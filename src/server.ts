@@ -22,7 +22,7 @@ const PORT: number = Number(process.env.PORT) || 3000
 const corsOptions = {
     origin: [process.env.DEV_CLIENT_URL || '', process.env.PROD_CLIENT_URL || ''],
     credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization']
 };
 
