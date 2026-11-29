@@ -4,6 +4,7 @@ import Doctor from "models/DoctorSchema";
 import Stripe from "stripe";
 import { winston_logger } from "@utils/logger";
 import { detectPaymentProvider } from "@utils/paymentProvider";
+import { fitsStripeLimit, toStripeUnitAmount } from "@utils/stripeAmount";
 
 interface BookingInterface {
     doctorId: string;
@@ -37,7 +38,7 @@ export const bookingSessionService = async ({ doctorId, userId, ip }: BookingInt
 
         const stripe = new Stripe(stripeKey);
 
-        const session = await stripe.checkout.sessions.create({
+        const createSession = (cur: string, unitAmount: number) => stripe.checkout.sessions.create({
             payment_method_types: ['card'],
             mode: 'payment',
             success_url: `${clientUrl}/payment-success-st?session_id={CHECKOUT_SESSION_ID}`,
@@ -51,8 +52,8 @@ export const bookingSessionService = async ({ doctorId, userId, ip }: BookingInt
             line_items: [
                 {
                     price_data: {
-                        currency: currency.toLowerCase(),
-                        unit_amount: Math.ceil(doctor.ticketPrice * exchangeRate * 100),
+                        currency: cur.toLowerCase(),
+                        unit_amount: unitAmount,
                         product_data: {
                             name: `Appointment with Dr. ${doctor.name}`,
                             description: doctor.bio || 'Medical consultation',
@@ -63,6 +64,23 @@ export const bookingSessionService = async ({ doctorId, userId, ip }: BookingInt
                 },
             ],
         });
+
+        // Charge in the visitor's currency when Stripe can; otherwise fall back
+        // to USD (currency not enabled on the account, or amount over Stripe's limit).
+        const usdAmount = toStripeUnitAmount(doctor.ticketPrice, 'USD');
+        const localAmount = toStripeUnitAmount(doctor.ticketPrice * exchangeRate, currency);
+        let session: Awaited<ReturnType<typeof createSession>>;
+        if (currency.toUpperCase() === 'USD' || !fitsStripeLimit(localAmount)) {
+            session = await createSession('USD', usdAmount);
+        } else {
+            try {
+                session = await createSession(currency, localAmount);
+            } catch (err) {
+                if (!(err instanceof Stripe.errors.StripeInvalidRequestError)) throw err;
+                winston_logger.error(`stripe ${currency} checkout failed, retrying in USD: ${err.message}`);
+                session = await createSession('USD', usdAmount);
+            }
+        }
 
         const booking = new Booking({
             doctor: doctor._id,
