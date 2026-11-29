@@ -45,7 +45,7 @@ export const stripeCountries: Record<string, string> = {
     US: 'USD', GB: 'GBP', EU: 'EUR', CA: 'CAD',
     AU: 'AUD', NZ: 'NZD', JP: 'JPY', SG: 'SGD',
     HK: 'HKD', IN: 'INR', BR: 'BRL', MX: 'MXN',
-    AE: 'AED', SA: 'SAR', QA: 'QAR', KW: 'KWD',
+    AE: 'AED', SA: 'SAR', QA: 'QAR',
     NO: 'NOK', SE: 'SEK', DK: 'DKK', CH: 'CHF',
     PL: 'PLN', CZ: 'CZK', HU: 'HUF', RO: 'RON',
     DE: 'EUR', FR: 'EUR', IT: 'EUR', ES: 'EUR',
