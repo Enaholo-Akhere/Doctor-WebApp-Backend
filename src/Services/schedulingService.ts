@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { syncEarningSafely } from 'Services/earningsService';
 import { DateTime, IANAZone } from 'luxon';
 import Booking from 'models/BookingSchema';
 import Doctor from 'models/DoctorSchema';
@@ -364,6 +365,8 @@ export const confirmPaidBooking = async (filter: Record<string, unknown>, now = 
         Doctor.updateOne({ _id: confirmed.doctor }, { $addToSet: { appointments: confirmed._id } }),
         User.updateOne({ _id: confirmed.user }, { $addToSet: { appointments: confirmed._id } }),
     ]);
+    // The doctor's earning for this booking (fee minus commission).
+    await syncEarningSafely(confirmed._id);
     return { booking: confirmed, firstTime: true };
 };
 
@@ -454,6 +457,7 @@ export const rescheduleBooking = async ({
             { new: true }
         );
         if (!updated) throw new SchedulingError('This appointment changed while you were editing it. Please refresh and try again.', 409);
+        await syncEarningSafely(updated._id);
         return { booking: updated, previousStart, firstSchedule: !hadTime };
     } catch (err) {
         if (isDuplicateKey(err)) throw new SchedulingError('Sorry, that time was just booked. Please pick another time.', 409);
@@ -488,12 +492,17 @@ export const cancelBookingByPatient = async ({
         { new: true }
     );
     if (!updated) throw new SchedulingError('This appointment is already cancelled.');
+    await syncEarningSafely(updated._id);
     return { booking: updated };
 };
 
 /** Doctor declines or cancels: free the slot too. */
-export const releaseSlotForCancellation = (bookingId: unknown, by: 'doctor' | 'system', now = new Date()) =>
-    Booking.updateOne(
+export const releaseSlotForCancellation = async (bookingId: unknown, by: 'doctor' | 'system', now = new Date()) => {
+    const res = await Booking.updateOne(
         { _id: bookingId },
         { $set: { cancelledAt: now, cancelledBy: by }, $unset: { slotKey: 1, holdExpiresAt: 1 } }
     );
+    // A paid booking the doctor cancels earns nothing.
+    await syncEarningSafely(bookingId);
+    return res;
+};

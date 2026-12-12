@@ -89,6 +89,16 @@ export interface DoctorSchemaInterface {
     timeSlots: timeSlots[];
     timezone?: string;
     slotDuration?: number;
+    payoutAccount?: {
+        country?: string;
+        currency?: string;
+        bankName?: string;
+        accountName?: string;
+        accountNumberEnc?: string;
+        accountLast4?: string;
+        routingCode?: string;
+        updatedAt?: Date;
+    };
     experiences: experiences[];
     reviews: mongoose.ObjectId[]
     averageRating: number;

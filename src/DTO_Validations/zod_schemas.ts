@@ -234,3 +234,25 @@ export const sendMessageSchema = z.object({
         html: z.string().min(1, 'Write a message').max(100_000),
     }),
 });
+
+// ── Doctor payouts ──────────────────────────────────────────────────
+export const payoutAccountSchema = z.object({
+    body: z.object({
+        country: z.string().trim().regex(/^[A-Za-z]{2}$/, 'Choose your country'),
+        currency: z.string().trim().regex(/^[A-Za-z]{3}$/, 'Choose the currency of the account'),
+        bankName: z.string().trim().min(2, 'Enter your bank’s name').max(120),
+        accountName: z.string().trim().min(2, 'Enter the name on the account').max(120),
+        accountNumber: z
+            .string()
+            .transform((v) => v.replace(/[\s-]/g, ''))
+            .pipe(z.string().regex(/^[A-Za-z0-9]{4,34}$/, 'Enter a valid account number or IBAN')),
+        routingCode: z.string().trim().max(40).regex(/^[A-Za-z0-9 \-]*$/, 'Use letters and numbers only').optional(),
+    }),
+});
+
+export const markPayoutPaidSchema = z.object({
+    params: z.object({ id: z.string().regex(/^[a-f0-9]{24}$/i, 'Invalid id') }),
+    body: z.object({
+        reference: z.string().trim().min(3, 'Enter the transfer reference').max(120),
+    }),
+});

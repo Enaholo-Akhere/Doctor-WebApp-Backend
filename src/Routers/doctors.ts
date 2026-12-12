@@ -3,7 +3,8 @@ import { sanitizedUser } from 'Middleware/sanitized';
 import validate from 'DTO_Validations/zod_validate';
 import { deleteMyDoctorAccount, updateMyBookingStatus, deleteDoctor, getAllDoctors, getDoctorById, getDoctorProfile, updateDoctor } from 'Controllers/doctorController';
 import { restrict } from 'Middleware/auth';
-import { bookingStatusSchema, updateDoctorSchema } from 'DTO_Validations/zod_schemas';
+import { bookingStatusSchema, payoutAccountSchema, updateDoctorSchema } from 'DTO_Validations/zod_schemas';
+import { myEarnings, myEarningsSummary, myPayoutAccount, myPayouts, updateMyPayoutAccount } from 'Controllers/payoutController';
 import { multerErrorHandler } from 'Middleware/multerErrorHandler';
 import { validateImage } from 'Middleware/validateImage';
 import { upload } from 'config/cloudStorageMulter';
@@ -17,6 +18,13 @@ router.get('/', getAllDoctors);
 router.get('/me/verification', [sanitizedUser, restrict(['doctor'])], myVerification)
 router.post('/me/documents', [sanitizedUser, restrict(['doctor'])], uploadDocument)
 router.delete('/me/documents/:documentId', [sanitizedUser, restrict(['doctor'])], removeDocument)
+// The signed-in doctor's earnings and monthly payouts.
+const doctorOnly = [sanitizedUser, restrict(['doctor'])];
+router.get('/me/earnings/summary', doctorOnly, myEarningsSummary)
+router.get('/me/earnings', doctorOnly, myEarnings)
+router.get('/me/payouts', doctorOnly, myPayouts)
+router.get('/me/payout-account', doctorOnly, myPayoutAccount)
+router.put('/me/payout-account', [...doctorOnly, validate(payoutAccountSchema)], updateMyPayoutAccount)
 router.get('/:id', getDoctorById);
 router.patch('/me/appointments/:bookingId/status', [sanitizedUser, restrict(['doctor']), validate(bookingStatusSchema)], asyncHandler(updateMyBookingStatus))
 router.delete('/me', [sanitizedUser, restrict(['doctor'])], asyncHandler(deleteMyDoctorAccount))

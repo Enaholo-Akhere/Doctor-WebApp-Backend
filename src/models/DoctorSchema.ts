@@ -91,6 +91,22 @@ const DoctorSchema = new mongoose.Schema<DoctorSchemaInterface>({
   deletedAt: { type: Date, default: null },
   deletedBy: { type: mongoose.Types.ObjectId, ref: "User" },
   appointments: [{ type: mongoose.Types.ObjectId, ref: "Booking" }],
+  // Where monthly payouts are sent. Never returned unless a query asks for
+  // "+payoutAccount"; the account number is stored encrypted (utils/fieldCrypto).
+  payoutAccount: {
+    type: new mongoose.Schema({
+      country: { type: String, maxLength: 2 },
+      currency: { type: String, maxLength: 3 },
+      bankName: { type: String, maxLength: 120 },
+      accountName: { type: String, maxLength: 120 },
+      accountNumberEnc: { type: String },
+      accountLast4: { type: String, maxLength: 4 },
+      /** Sort code, routing number, SWIFT/BIC or branch code, if the bank needs one. */
+      routingCode: { type: String, maxLength: 40 },
+      updatedAt: { type: Date },
+    }, { _id: false }),
+    select: false,
+  },
 }, { timestamps: true });
 
 // New doctors get a slug at sign-up. Profile edits go through

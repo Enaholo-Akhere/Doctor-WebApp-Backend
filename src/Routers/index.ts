@@ -8,6 +8,7 @@ import pushRoutes from './push';
 import consultationRoutes from './consultations';
 import aiChatRoutes from 'ai-chat/aiChat.routes';
 import adminRoutes from './admin';
+import adminPayoutRoutes from './adminPayouts';
 import fileRoutes from './files';
 
 import express from 'express'
@@ -23,6 +24,7 @@ router.use('/chat', chatRoutes);
 router.use('/push', pushRoutes);
 router.use('/consultations', consultationRoutes);
 router.use('/ai-chat', aiChatRoutes);
+router.use('/admin/payouts', adminPayoutRoutes);
 router.use('/admin', adminRoutes);
 router.use('/files', fileRoutes);
 
