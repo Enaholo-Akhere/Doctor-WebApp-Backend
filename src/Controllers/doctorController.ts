@@ -1,3 +1,4 @@
+import { notifyCancelled } from 'Services/appointmentNotifications';
 import { handleError } from "@utils/handledError";
 import { NextFunction, Request, Response } from "express";
 import { updateBookingStatusService, deleteDoctorService, getDoctorByIdService, getDoctorProfileService, getDoctorService, updateDoctorService } from "Services/doctorService";
@@ -118,6 +119,8 @@ export const updateMyBookingStatus = async (req: Request, res: Response, next: N
     }
 
     res.status(200).json({ message, status: true, data })
+
+    if (status === 'cancelled' && (data as any)?.isPaid) void notifyCancelled((data as any)._id, 'doctor')
 
     // Let the patient know (best effort; never blocks the response).
     const booking = data as any

@@ -42,6 +42,10 @@ const DoctorSchema = new mongoose.Schema<DoctorSchemaInterface>({
   bio: { type: String, maxLength: 50 },
   about: { type: String },
   timeSlots: { type: [{ startingTime: String, endingTime: String, day: String }], default: [] },
+  /** IANA zone the weekly hours above are in, e.g. "Africa/Lagos". */
+  timezone: { type: String },
+  /** Appointment length in minutes. */
+  slotDuration: { type: Number, enum: [15, 20, 30, 45, 60], default: 30 },
   reviews: [{ type: mongoose.Types.ObjectId, ref: "Review" }],
   averageRating: {
     type: Number,

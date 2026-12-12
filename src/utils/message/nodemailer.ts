@@ -85,15 +85,52 @@ const sendResetPasswordSuccessfulEmail = async (respData: { name: string, email:
     };
 };
 
-const sendPatientBookingEmail = async (respData: BookingCompleteInterface) => {
-    const mailOptions = <mailOptions>{
+const icsAttachment = (ics?: string) =>
+    ics ? [{ filename: 'appointment.ics', content: ics, contentType: 'text/calendar; charset=utf-8; method=PUBLISH' }] : undefined;
+
+/**
+ * Sends with the .ics attached; if the transport rejects the attachment, sends
+ * again without it so the message itself is never lost.
+ */
+const sendWithCalendar = async (options: mailOptions & { attachments?: unknown[] }) => {
+    try {
+        return await transporter.sendMail(options as any);
+    } catch (error) {
+        if (!options.attachments) throw error;
+        winston_logger.error(`email with calendar attachment failed, retrying without: ${(error as Error).message}`);
+        const { attachments, ...rest } = options;
+        return transporter.sendMail(rest as any);
+    }
+};
+
+/** Reminder / reschedule / cancellation emails (see appointmentNotifications). */
+const sendAppointmentEmail = async ({ to, subject, html, ics }: { to: string; subject: string; html: string; ics?: string }) => {
+    try {
+        const sent = await sendWithCalendar({
+            from: `CareConnect <${process.env.AUTH_EMAIL}>`,
+            to,
+            subject,
+            html,
+            attachments: icsAttachment(ics),
+        } as any);
+        if (!sent?.messageId?.length) throw new Error('message not sent');
+        return { sent };
+    } catch (error: any) {
+        winston_logger.error(error.message, error.stack);
+        return { error };
+    }
+};
+
+const sendPatientBookingEmail = async (respData: BookingCompleteInterface, ics?: string) => {
+    const mailOptions = <mailOptions & { attachments?: unknown[] }>{
         from: `CareConnect <${process.env.AUTH_EMAIL}>`,
         to: respData.patientEmail,
-        subject: 'Your Booking Confirmation',
+        subject: respData.appointmentTime ? `Appointment confirmed: ${respData.appointmentTime}` : 'Your Booking Confirmation',
         html: patientBookingTemplate(respData),
+        attachments: icsAttachment(ics),
     };
     try {
-        const sent = await transporter.sendMail(mailOptions);
+        const sent = await sendWithCalendar(mailOptions);
         if (!sent.messageId.length) throw new Error('message not sent');
 
         return { sent }
@@ -104,15 +141,16 @@ const sendPatientBookingEmail = async (respData: BookingCompleteInterface) => {
     };
 }
 
-const sendDoctorBookingEmail = async (respData: BookingCompleteInterface) => {
-    const mailOptions = <mailOptions>{
+const sendDoctorBookingEmail = async (respData: BookingCompleteInterface, ics?: string) => {
+    const mailOptions = <mailOptions & { attachments?: unknown[] }>{
         from: `CareConnect <${process.env.AUTH_EMAIL}>`,
         to: respData.doctorEmail,
-        subject: 'New Booking Alert',
+        subject: respData.appointmentTime ? `New appointment: ${respData.appointmentTime}` : 'New Booking Alert',
         html: doctorBookingTemplate(respData),
+        attachments: icsAttachment(ics),
     };
     try {
-        const sent = await transporter.sendMail(mailOptions);
+        const sent = await sendWithCalendar(mailOptions);
         if (!sent.messageId.length) throw new Error('message not sent');
 
         return { sent };
@@ -124,4 +162,4 @@ const sendDoctorBookingEmail = async (respData: BookingCompleteInterface) => {
 }
 
 
-export { transporter, sendVerificationEmail, sendResetPasswordEmail, sendPatientBookingEmail, sendDoctorBookingEmail, sendResetPasswordSuccessfulEmail }
+export { transporter, sendAppointmentEmail, sendVerificationEmail, sendResetPasswordEmail, sendPatientBookingEmail, sendDoctorBookingEmail, sendResetPasswordSuccessfulEmail }

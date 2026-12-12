@@ -87,6 +87,8 @@ export interface DoctorSchemaInterface {
     bio: string;
     about: string;
     timeSlots: timeSlots[];
+    timezone?: string;
+    slotDuration?: number;
     experiences: experiences[];
     reviews: mongoose.ObjectId[]
     averageRating: number;
@@ -110,7 +112,19 @@ export interface BookSchemaInterface {
     doctor: mongoose.ObjectId;
     user: mongoose.ObjectId;
     ticketPrice: string;
-    appointmentDate: Date
+    appointmentStart?: Date;
+    appointmentEnd?: Date;
+    doctorTimezone?: string;
+    patientTimezone?: string;
+    slotKey?: string;
+    holdExpiresAt?: Date;
+    needsReschedule?: boolean;
+    rescheduleCount?: number;
+    cancelledAt?: Date;
+    cancelledBy?: 'patient' | 'doctor' | 'system';
+    cancelReason?: string;
+    confirmedAt?: Date;
+    reminders?: { dayBeforeAt?: Date; hourBeforeAt?: Date };
     status: string;
     isPaid: boolean;
     createdAt: Date;
@@ -177,5 +191,7 @@ export interface BookingCompleteInterface {
     ticketPrice: string | number;
     bookingRef: string;
     bookedOn: string;
+    /** Human-readable appointment time in the recipient's zone. */
+    appointmentTime?: string;
     paymentDetail?: Partial<paymentDetailInterface>;
 }

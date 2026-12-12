@@ -133,8 +133,11 @@ const timeSlotSchema = z.object({
         ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'],
         { errorMap: () => ({ message: 'Invalid day' }) }
     ),
-    startingTime: z.string().min(1, 'Starting time is required'),
-    endingTime: z.string().min(1, 'Ending time is required'),
+    startingTime: z.string().regex(/^([01]?\d|2[0-3]):[0-5]\d$/, 'Use a time like 09:00'),
+    endingTime: z.string().regex(/^(([01]?\d|2[0-3]):[0-5]\d|24:00)$/, 'Use a time like 17:00'),
+}).refine((s) => s.endingTime === '24:00' || s.endingTime === '00:00' || s.endingTime.padStart(5, '0') > s.startingTime.padStart(5, '0'), {
+    message: 'End time must be after the start time',
+    path: ['endingTime'],
 });
 
 
@@ -166,6 +169,15 @@ export const updateDoctorSchema = z.object({
             .union([z.string(), z.array(timeSlotSchema)])
             .transform((val) => (typeof val === 'string' ? JSON.parse(val) : val))
             .pipe(z.array(timeSlotSchema))
+            .optional(),
+        timezone: z
+            .string()
+            .refine((tz) => { try { new Intl.DateTimeFormat('en', { timeZone: tz }); return true; } catch { return false; } }, 'Invalid time zone')
+            .optional(),
+        slotDuration: z
+            .union([z.number(), z.string()])
+            .transform((val) => Number(val))
+            .refine((val) => [15, 20, 30, 45, 60].includes(val), 'Appointment length must be 15, 20, 30, 45 or 60 minutes')
             .optional(),
     }),
 });

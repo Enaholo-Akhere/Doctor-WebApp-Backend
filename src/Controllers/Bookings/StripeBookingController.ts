@@ -2,11 +2,10 @@ import { handleError } from "@utils/handledError";
 import { NextFunction, Request, Response } from "express";
 import { bookingSessionService } from "Services/bookingService";
 import Booking from "models/BookingSchema";
-import Doctor from "models/DoctorSchema";
-import User from "models/UserSchema";
 import { winston_logger } from "@utils/logger";
 import Stripe from "stripe";
-import { sendDoctorBookingEmail, sendPatientBookingEmail } from "@utils/message/nodemailer";
+import { confirmPaidBooking, SchedulingError } from "Services/schedulingService";
+import { notifyConfirmed } from "Services/appointmentNotifications";
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, {
     apiVersion: '2026-04-22.dahlia',
@@ -26,8 +25,13 @@ export const bookingSessionController = async (req: Request, res: Response, next
         res.status(400).json({ status: 'failed', message: 'Only patients can book appointments' });
         return;
     }
-    const { message, error, url, sessionId } = await bookingSessionService({ doctorId, userId, ip });
+    const { start, timezone } = (req.body ?? {}) as { start?: string; timezone?: string };
+    const { message, error, url, sessionId } = await bookingSessionService({ doctorId, userId, ip, start, patientTimezone: timezone });
 
+    if (error instanceof SchedulingError) {
+        res.status(error.status).json({ status: 'failed', message: error.message });
+        return;
+    }
     if (error) return next(handleError(error));
 
     res.status(200).json({ message, url, sessionId });
@@ -62,69 +66,32 @@ export const stripeWebhook = async (req: Request, res: Response) => {
 
         if (session.payment_status === 'paid') {
             try {
-                // ✅ Mark booking as paid
-                const booking = await Booking.findOneAndUpdate(
-                    { sessionId: session.id },
-                    { isPaid: true, status: 'approved' },
-                    { new: true }
-                ).populate([
-                    { path: 'doctor', select: 'name _id email' },
-                    { path: 'user', select: 'name email _id' },
-                ]);
-
+                const { booking, firstTime } = await confirmPaidBooking({ sessionId: session.id });
                 if (!booking) {
-                    winston_logger.error('No booking found for session:', session.id);
+                    winston_logger.error(`No booking found for session: ${session.id}`);
                     res.status(404).json({ message: 'Booking not found' });
                     return;
                 }
-
-                // ✅ Add booking to user and doctor's appointments
-                const [docAppointment, userAppointment] = await Promise.all([
-                    Doctor.findByIdAndUpdate(booking.doctor._id, {
-                        $push: { appointments: booking._id }
-                    }),
-
-                    User.findByIdAndUpdate(booking.user._id, {
-                        $push: { appointments: booking._id }
-                    })
-
-                ])
-
-                if (!docAppointment || !userAppointment) {
-                    winston_logger.error('Failed to update doctor or user appointments for booking:', booking._id);
-                    res.status(500).json({ message: 'Failed to update appointments' });
-                    return;
-                };
-
-                if (docAppointment && userAppointment) {
-
-                    const bookedOn = booking.createdAt.toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
-                    const bookingDetail = {
-                        patientName: booking.user.name,
-                        doctorName: booking.doctor.name,
-                        ticketPrice: booking.ticketPrice,
-                        patientEmail: booking.user.email,
-                        doctorEmail: booking.doctor.email,
-                        bookingRef: booking.user._id.toString().slice(8).toUpperCase(),
-                        bookedOn,
-                    }
-
-                    await sendPatientBookingEmail(bookingDetail);
-
-                    await sendDoctorBookingEmail(bookingDetail);
-
-
-                    winston_logger.info(`Booking ${booking._id} marked as paid and approved. Doctor: ${booking.doctor.name}, User: ${booking.user.name}`);
+                // Stripe retries webhooks: only the first delivery sends emails.
+                if (firstTime) {
+                    void notifyConfirmed(booking._id);
+                    winston_logger.info(`Booking ${booking._id} paid and confirmed`);
                 }
-
-                winston_logger.info(`Booking confirmed}`);
-
             } catch (error: any) {
-                winston_logger.error('Webhook handler error:', error.message);
+                winston_logger.error(`Webhook handler error: ${error.message}`);
                 res.status(500).json({ message: error.message });
                 return;
             }
         }
+    }
+
+    // Checkout abandoned: give the slot back straight away instead of waiting for the hold to lapse.
+    if (event.type === 'checkout.session.expired') {
+        const session = event.data.object as any;
+        await Booking.updateOne(
+            { sessionId: session.id, isPaid: false, status: 'pending' },
+            { $unset: { slotKey: 1, holdExpiresAt: 1 } }
+        ).catch((e) => winston_logger.error(`release on expiry failed: ${e.message}`));
     }
 
     res.json({ received: true });

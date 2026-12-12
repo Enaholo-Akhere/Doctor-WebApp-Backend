@@ -139,7 +139,7 @@ export const getUserProfileService = async (id: string) => {
         const user = await Users.findById(id).select(['-password', '-__v', '-refreshedToken']).populate({
             path: 'appointments',
             populate: [
-                { path: 'doctor', select: 'name photo specialization averageRating totalRating hospital status timeSlots' },
+                { path: 'doctor', select: 'name photo specialization averageRating totalRating hospital status timeSlots timezone slotDuration' },
                 { path: 'user', select: 'name email photo' },
             ]
         });

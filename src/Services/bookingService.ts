@@ -1,40 +1,35 @@
-import User from "models/UserSchema";
 import Booking from "models/BookingSchema";
-import Doctor from "models/DoctorSchema";
 import Stripe from "stripe";
 import { winston_logger } from "@utils/logger";
 import { detectPaymentProvider } from "@utils/paymentProvider";
 import { fitsStripeLimit, toStripeUnitAmount } from "@utils/stripeAmount";
+import { holdSlot, releaseHold } from "Services/schedulingService";
+import { formatAppointment } from "@utils/calendar";
 
 interface BookingInterface {
     doctorId: string;
     userId: string;
     ip: string;
+    /** Chosen slot start (ISO, UTC). */
+    start?: string;
+    patientTimezone?: string;
 }
 
-export const bookingSessionService = async ({ doctorId, userId, ip }: BookingInterface) => {
+export const bookingSessionService = async ({ doctorId, userId, ip, start, patientTimezone }: BookingInterface) => {
     const stripeKey: string = process.env.STRIPE_SECRET_KEY || "";
     const devUrl: string = process.env.DEV_CLIENT_URL || "";
     const prodUrl: string = process.env.PROD_CLIENT_URL || "";
     const clientUrl = process.env.NODE_ENV === 'production' ? prodUrl : devUrl;
     const cancelUrl = `${clientUrl}/doctor/${doctorId}`;
 
+    let holdId: unknown = null;
     try {
         const { currency, exchangeRate, countryCode, provider } = await detectPaymentProvider(ip);
 
-        const [doctor, user] = await Promise.all([
-            Doctor.findById(doctorId),
-            User.findById(userId)
-        ]);
-
-        const userAppointments = new Set(user?.appointments?.map(String));
-        const hasBooked = doctor?.appointments?.some((appt) => userAppointments.has(String(appt)));
-
-        if (hasBooked) throw new Error('You have booked this doctor already');
-
-        if (!doctor || !user || doctor.isApproved !== 'approved' || doctor.deletedAt) {
-            throw new Error('Doctor or user not found');
-        }
+        // Reserve the time first, so two patients can never pay for the same slot.
+        const { booking, doctor, user } = await holdSlot({ doctorId, userId, start, patientTimezone });
+        holdId = booking._id;
+        const when = formatAppointment(booking.appointmentStart!, patientTimezone || booking.doctorTimezone);
 
         const stripe = new Stripe(stripeKey);
 
@@ -45,9 +40,13 @@ export const bookingSessionService = async ({ doctorId, userId, ip }: BookingInt
             cancel_url: cancelUrl,
             customer_email: user.email,
             client_reference_id: doctorId,
+            // Stripe's minimum; the slot hold lasts a little longer than the session.
+            expires_at: Math.floor(Date.now() / 1000) + 30 * 60,
             metadata: {
                 userId: userId.toString(),
-                doctorId
+                doctorId,
+                bookingId: String(booking._id),
+                appointmentStart: booking.appointmentStart!.toISOString(),
             },
             line_items: [
                 {
@@ -56,7 +55,7 @@ export const bookingSessionService = async ({ doctorId, userId, ip }: BookingInt
                         unit_amount: unitAmount,
                         product_data: {
                             name: `Appointment with Dr. ${doctor.name}`,
-                            description: doctor.bio || 'Medical consultation',
+                            description: when,
                             images: doctor.photo?.imageUrl ? [doctor.photo.imageUrl] : [],
                         },
                     },
@@ -70,11 +69,13 @@ export const bookingSessionService = async ({ doctorId, userId, ip }: BookingInt
         const usdAmount = toStripeUnitAmount(doctor.ticketPrice, 'USD');
         const localAmount = toStripeUnitAmount(doctor.ticketPrice * exchangeRate, currency);
         let session: Awaited<ReturnType<typeof createSession>>;
+        let chargedCurrency = 'USD';
         if (currency.toUpperCase() === 'USD' || !fitsStripeLimit(localAmount)) {
             session = await createSession('USD', usdAmount);
         } else {
             try {
                 session = await createSession(currency, localAmount);
+                chargedCurrency = currency.toUpperCase();
             } catch (err) {
                 if (!(err instanceof Stripe.errors.StripeInvalidRequestError)) throw err;
                 winston_logger.error(`stripe ${currency} checkout failed, retrying in USD: ${err.message}`);
@@ -82,17 +83,17 @@ export const bookingSessionService = async ({ doctorId, userId, ip }: BookingInt
             }
         }
 
-        const booking = new Booking({
-            doctor: doctor._id,
-            user: user._id,
-            ticketPrice: doctor.ticketPrice,
-            sessionId: session.id,
-            isPaid: false,
-            status: 'pending',
-            paymentPlatform: 'stp'
-        });
+        // Same shape the Flutterwave flow stores, so dashboards and emails can show the fee.
+        const paymentDetail = {
+            baseAmount: Number(doctor.ticketPrice),
+            baseCurrency: 'USD',
+            customerCurrency: chargedCurrency,
+            exchangeRate: chargedCurrency === 'USD' ? 1 : exchangeRate,
+            ipAddress: ip,
+            amountPaid: chargedCurrency === 'USD' ? Number(doctor.ticketPrice) : Number(doctor.ticketPrice) * exchangeRate,
+        };
 
-        await booking.save();
+        await Booking.updateOne({ _id: booking._id }, { sessionId: session.id, paymentPlatform: 'stp', paymentDetail });
 
         return {
             message: 'Checkout session created',
@@ -101,6 +102,7 @@ export const bookingSessionService = async ({ doctorId, userId, ip }: BookingInt
         };
 
     } catch (error: any) {
+        if (holdId) await releaseHold(holdId).catch(() => undefined);
         winston_logger.error(error.message, error.stack);
         return { message: error.message, error, url: null };
     }

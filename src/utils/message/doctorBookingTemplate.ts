@@ -8,6 +8,7 @@ export const doctorBookingTemplate = ({
   bookingRef,
   paymentDetail,
   bookedOn,
+  appointmentTime,
 }: BookingCompleteInterface) => {
 
   const devUrl: string = process.env.DEV_CLIENT_URL || "";
@@ -76,6 +77,13 @@ export const doctorBookingTemplate = ({
 
         <!-- Detail Rows -->
         <table cellpadding="0" cellspacing="0" width="100%" style="margin-bottom:24px;">
+
+          ${appointmentTime ? `<tr>
+            <td style="padding:14px 0; border-bottom:1px solid #f1f5f9;">
+              <p style="margin:0 0 3px; font-size:10px; text-transform:uppercase; letter-spacing:0.1em; font-weight:700; color:#94a3b8;">Appointment</p>
+              <p style="margin:0; font-size:15px; font-weight:700; color:#0f766e;">${appointmentTime}</p>
+            </td>
+          </tr>` : ''}
 
           <tr>
             <td style="padding:14px 0; border-bottom:1px solid #f1f5f9;">

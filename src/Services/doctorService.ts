@@ -1,3 +1,4 @@
+import { releaseSlotForCancellation } from 'Services/schedulingService';
 import mongoose from "mongoose"
 import { log, winston_logger } from "@utils/logger"
 import _ from "lodash"
@@ -76,7 +77,7 @@ export const updateDoctorService = async ({ id, userData }: { id: string, userDa
     // Only profile fields a doctor may edit; never role, email, password, approval or rating.
     const parseList = (value: unknown) => (typeof value === 'string' ? JSON.parse(value || '[]') : value);
     const allowedFields: Record<string, unknown> = _.pick(userData, [
-        'name', 'phone', 'gender', 'photo', 'specialization', 'bio', 'about', 'ticketPrice',
+        'name', 'phone', 'gender', 'photo', 'specialization', 'bio', 'about', 'ticketPrice', 'timezone', 'slotDuration',
     ]);
     for (const key of ['qualifications', 'experiences', 'timeSlots'] as const) {
         if (userData[key] !== undefined) allowedFields[key] = parseList(userData[key]);
@@ -127,7 +128,7 @@ export const getDoctorProfileService = async (doctorId: string) => {
         const doctor = await Doctor.findById(doctorId).select(['-password', '-__v', '-refreshedToken']).populate({
             path: 'appointments',
             populate: [
-                { path: 'doctor', select: 'name photo specialization averageRating status timeSlots' },
+                { path: 'doctor', select: 'name photo specialization averageRating status timeSlots timezone slotDuration' },
                 // The doctor's own patients: contact + health summary for care.
                 { path: 'user', select: 'name email photo phone gender bloodType genotype dateOfBirth heightCm weightKg allergies chronicConditions medications' },
             ]
@@ -152,11 +153,12 @@ export const updateBookingStatusService = async (doctorId: string, bookingId: st
             { status },
             { new: true, runValidators: true }
         ).populate([
-            { path: 'doctor', select: 'name photo specialization averageRating status timeSlots' },
+            { path: 'doctor', select: 'name photo specialization averageRating status timeSlots timezone slotDuration' },
             { path: 'user', select: 'name email photo phone gender bloodType genotype dateOfBirth heightCm weightKg allergies chronicConditions medications' },
         ])
 
         if (!booking) throw new Error('booking not found')
+        if (status === 'cancelled') await releaseSlotForCancellation(booking._id, 'doctor')
         return { data: booking, message: status === 'approved' ? 'Appointment confirmed' : 'Appointment declined' }
     }
     catch (error: any) {

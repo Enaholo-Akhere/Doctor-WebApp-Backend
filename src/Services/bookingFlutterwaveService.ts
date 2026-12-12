@@ -1,14 +1,13 @@
 
 import { winston_logger } from "@utils/logger";
 import axios from "axios";
-import Doctor from "models/DoctorSchema";
-import User from "models/UserSchema";
 import Booking from 'models/BookingSchema';
 import { detectPaymentProvider } from "@utils/paymentProvider";
+import { confirmPaidBooking, holdSlot, releaseHold, SchedulingError } from "Services/schedulingService";
 
 
 
-export const initialBookingService = async ({ amount, userId, ip, doctorId }: { ip: string, doctorId: string, userId: string, amount: string, name: string, email: string }) => {
+export const initialBookingService = async ({ amount, userId, ip, doctorId, start, patientTimezone }: { ip: string, doctorId: string, userId: string, amount: string, name: string, email: string, start?: string, patientTimezone?: string }) => {
     const secK = process.env.FLUTTER_SECRET_KEY;
     const DEV_CLIENT_URL = process.env.DEV_CLIENT_URL
     const PROD_CLIENT_URL = process.env.PROD_CLIENT_URL
@@ -16,22 +15,13 @@ export const initialBookingService = async ({ amount, userId, ip, doctorId }: { 
     const redirectUrl = `${baseUrl}/payment-success-fl?doctorId=${doctorId}`
 
 
+    let holdId: unknown = null;
     try {
-        const { currency, exchangeRate, countryCode, provider } = await detectPaymentProvider(ip);
+        const { currency, exchangeRate } = await detectPaymentProvider(ip);
 
-        const [user, doctor] = await Promise.all([
-            User.findById(userId),
-            Doctor.findById(doctorId)
-        ]);
-
-
-        // const userAppointments = new Set(user?.appointments?.map(String));
-        // const hasBooked = doctor?.appointments?.some((appt) => userAppointments.has(String(appt)));
-
-        // if (hasBooked) throw new Error('You have booked this doctor already')
-
-        // Only verified doctors can be booked.
-        if (!user || !doctor || doctor.isApproved !== 'approved' || doctor.deletedAt) throw new Error('Doctor or user not found');
+        // Reserve the time first (also checks the doctor is verified and bookable).
+        const { booking, doctor, user } = await holdSlot({ doctorId, userId, start, patientTimezone });
+        holdId = booking._id;
 
         const price = exchangeRate * Number(doctor?.ticketPrice);
 
@@ -44,11 +34,7 @@ export const initialBookingService = async ({ amount, userId, ip, doctorId }: { 
             amountPaid: price
         }
 
-        const userExist = user && doctor;
-
-        if (!userExist) throw new Error('User not found!');
-
-        const tx_ref = `tx-${Date.now()}`;
+        const tx_ref = `tx-${String(booking._id)}-${Date.now()}`;
 
         const response = await axios.post(
             'https://api.flutterwave.com/v3/payments',
@@ -66,6 +52,8 @@ export const initialBookingService = async ({ amount, userId, ip, doctorId }: { 
                     doctorId: doctor?.toObject()._id.toString(),
                     userId: user?.toObject()._id.toString(),
                     ticketPrice: amount,
+                    bookingId: String(booking._id),
+                    appointmentStart: booking.appointmentStart?.toISOString(),
                 }
             },
             {
@@ -74,72 +62,50 @@ export const initialBookingService = async ({ amount, userId, ip, doctorId }: { 
                 },
             }
         );
-        const booking = new Booking({
-            doctor: doctor?._id,
-            user: user?._id,
-            ticketPrice: doctor?.ticketPrice,
-            isPaid: false,
-            status: 'pending',
-            paymentPlatform: 'flw',
-            sessionId: tx_ref,
-            paymentDetail
-        });
-
-        await booking.save();
+        await Booking.updateOne({ _id: booking._id }, { paymentPlatform: 'flw', sessionId: tx_ref, paymentDetail });
 
         return { data: response.data }
     } catch (error: any) {
+        if (holdId) await releaseHold(holdId).catch(() => undefined);
         winston_logger.error(error.message, error.stack);
         return { error, message: error.message };
     }
 };
 
 
+/**
+ * Patient is redirected back from Flutterwave. Verify the transaction with
+ * Flutterwave, check it belongs to this patient's pending booking and covers
+ * the amount, then confirm that booking (never create a second one).
+ */
 export const verifyBookingFlutterwaveService = async ({ transactionId, userId, doctorId }: { transactionId: string, userId: string, doctorId: string }) => {
-
     try {
+        if (!transactionId) throw new Error('could not get user transaction');
         const response = await axios.get(
-            `https://api.flutterwave.com/v3/transactions/${transactionId}/verify`,
-            {
-                headers: {
-                    Authorization: `Bearer ${process.env.FLUTTER_SECRET_KEY}`,
-                },
-            }
+            `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(transactionId)}/verify`,
+            { headers: { Authorization: `Bearer ${process.env.FLUTTER_SECRET_KEY}` } }
         );
 
+        const data = response.data?.data;
+        if (!data) throw new Error('could not get user transaction');
+        if (data.status !== 'successful') throw new Error('Payment was not successful');
 
-        if (!response.data.data) throw new Error('could not get user transaction')
+        const booking = await Booking.findOne({ sessionId: data.tx_ref, user: userId, doctor: doctorId });
+        if (!booking) throw new Error('Booking not found for this payment');
 
-        const data = response.data.data;
+        const expected = Number(booking.paymentDetail?.amountPaid ?? 0);
+        const currency = booking.paymentDetail?.customerCurrency;
+        if ((currency && data.currency !== currency) || Number(data.amount) + 0.01 < expected) {
+            throw new Error('Payment amount does not match the booking');
+        }
 
-
-        const [user, doctor] = await Promise.all([
-            User.findById(userId),
-            Doctor.findById(doctorId)
-        ])
-
-        const userExist = user && doctor;
-
-        if (!userExist) throw new Error('User not found!');
-
-        if (!userExist) throw new Error('User not found!');
-
-        const booking = new Booking({
-            doctor: doctor?._id,
-            user: user?._id,
-            ticketPrice: doctor?.ticketPrice,
-            isPaid: true,
-            status: 'approved',
-            paymentPlatform: 'flw',
-            sessionId: data.tx_ref,
-        });
-
-        await booking.save();
-
-        return { data }
+        const { firstTime } = await confirmPaidBooking({ _id: booking._id });
+        return { data, bookingId: String(booking._id), firstTime };
     }
     catch (error: any) {
         winston_logger.info(error.message, error.stack);
         return { message: error.message, error }
     }
 }
+
+export { SchedulingError };

@@ -1,15 +1,12 @@
 import { NextFunction, Request, Response } from 'express';
-import { initialBookingService, verifyBookingFlutterwaveService } from 'Services/bookingFlutterwaveService';
+import { initialBookingService, SchedulingError, verifyBookingFlutterwaveService } from 'Services/bookingFlutterwaveService';
+import { confirmPaidBooking } from 'Services/schedulingService';
+import { notifyConfirmed } from 'Services/appointmentNotifications';
 import { handleError } from '@utils/handledError';
-import Booking from 'models/BookingSchema';
-import User from 'models/UserSchema';
-import Doctor from 'models/DoctorSchema';
-import { sendDoctorBookingEmail, sendPatientBookingEmail } from '@utils/message/nodemailer';
 import { winston_logger } from '@utils/logger';
-import { BookingCompleteInterface } from 'types';
 
 export const flutterInitialPayment = async (req: Request, res: Response, next: NextFunction) => {
-    const { amount, email, name } = req.body;
+    const { amount, email, name, start, timezone } = req.body;
     const { doctorId } = req.params;
     const { id: userId } = res.locals.auth;
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() ||
@@ -17,8 +14,12 @@ export const flutterInitialPayment = async (req: Request, res: Response, next: N
         req.ip ||
         "";
 
-    const { message, error, data } = await initialBookingService({ amount, email, name, userId, doctorId, ip });
+    const { message, error, data } = await initialBookingService({ amount, email, name, userId, doctorId, ip, start, patientTimezone: timezone });
 
+    if (error instanceof SchedulingError) {
+        res.status(error.status).json({ status: 'failed', message: error.message });
+        return;
+    }
     if (error) {
         next(handleError(error))
         return;
@@ -34,12 +35,13 @@ export const verifyFlutterwavePayment = async (req: Request, res: Response, next
     const { doctorId } = req.params;
     const { id: userId } = res.locals.auth;
 
-    const { data, message, error } = await verifyBookingFlutterwaveService({ transactionId, userId, doctorId });
+    const { data, message, error, bookingId, firstTime } = await verifyBookingFlutterwaveService({ transactionId, userId, doctorId });
 
     if (error) {
         next(handleError(error));
         return;
     }
+    if (firstTime) void notifyConfirmed(bookingId);
 
     res.status(200).json({
         data: {
@@ -49,6 +51,7 @@ export const verifyFlutterwavePayment = async (req: Request, res: Response, next
             transaction_id: data.id,
             status: data.status,
             created_at: data.created_at,
+            bookingId,
         },
         message,
         status: true,
@@ -70,61 +73,14 @@ export const flutterwaveWebhook = async (req: Request, res: Response) => {
         const payload = req.body;
 
 
-        if (payload?.status === 'successful') {
-            const booking = await Booking.findOneAndUpdate(
-                { sessionId: payload.txRef },
-                {
-                    isPaid: true,
-                    status: 'approved',
-                },
-                { new: true }
-            ).populate([
-                { path: 'doctor', select: 'name _id email ticketPrice' },
-                { path: 'user', select: 'name email _id' },
-            ]);
+        // Flutterwave sends either { status, txRef } or { event, data: { status, tx_ref } }.
+        const status = payload?.data?.status ?? payload?.status;
+        const txRef = payload?.data?.tx_ref ?? payload?.txRef ?? payload?.tx_ref;
 
+        if (status === 'successful' && txRef) {
+            const { booking, firstTime } = await confirmPaidBooking({ sessionId: txRef });
             if (!booking) throw new Error('booking not found');
-
-            const [docAppointment, userAppointment] = await Promise.all([
-                Doctor.findByIdAndUpdate(booking.doctor._id, {
-                    $push: { appointments: booking._id }
-                }),
-
-                User.findByIdAndUpdate(booking.user._id, {
-                    $push: { appointments: booking._id }
-                })
-
-            ])
-
-            if (!docAppointment || !userAppointment) {
-                throw new Error('Failed to update appointments');
-            };
-
-            if (docAppointment && userAppointment && booking) {
-
-                const bookedOn = booking.createdAt.toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
-                const bookingDetail: BookingCompleteInterface = {
-                    patientName: booking.user.name,
-                    doctorName: booking.doctor.name,
-                    ticketPrice: booking.doctor.ticketPrice,
-                    patientEmail: booking.user.email,
-                    doctorEmail: booking.doctor.email,
-                    bookingRef: booking._id.toString().slice(8).toUpperCase(),
-                    bookedOn,
-                    paymentDetail: {
-                        customerCurrency: booking.paymentDetail.customerCurrency,
-                        baseCurrency: booking.paymentDetail.baseCurrency,
-                        amountPaid: booking.paymentDetail.amountPaid,
-                        baseAmount: booking.paymentDetail.baseAmount
-                    }
-                }
-
-
-                await sendPatientBookingEmail(bookingDetail);
-
-                await sendDoctorBookingEmail(bookingDetail);
-            }
-
+            if (firstTime) void notifyConfirmed(booking._id);
         }
         res.status(200).end();
         return;

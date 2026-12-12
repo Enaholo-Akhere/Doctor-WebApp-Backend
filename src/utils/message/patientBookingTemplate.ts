@@ -6,6 +6,7 @@ export const patientBookingTemplate = ({
   doctorName,
   bookingRef,
   bookedOn,
+  appointmentTime,
   paymentDetail
 }: BookingCompleteInterface) => {
   const devUrl: string = process.env.DEV_CLIENT_URL || "";
@@ -89,6 +90,13 @@ export const patientBookingTemplate = ({
             </td>
           </tr>
 
+          ${appointmentTime ? `<tr>
+            <td style="padding:14px 0; border-bottom:1px solid #f1f5f9;">
+              <p style="margin:0 0 3px; font-size:10px; text-transform:uppercase; letter-spacing:0.1em; font-weight:700; color:#94a3b8;">Appointment</p>
+              <p style="margin:0; font-size:15px; font-weight:700; color:#0f766e;">${appointmentTime}</p>
+            </td>
+          </tr>` : ''}
+
           <tr>
             <td style="padding:14px 0; border-bottom:1px solid #f1f5f9;">
               <p style="margin:0 0 3px; font-size:10px; text-transform:uppercase; letter-spacing:0.1em; font-weight:700; color:#94a3b8;">Booked On</p>
@@ -120,7 +128,7 @@ export const patientBookingTemplate = ({
                     <table cellpadding="0" cellspacing="0" width="100%">
                       <tr>
                         <td style="font-size:15px; font-weight:700; color:#1e293b;">Total Paid</td>
-                        // <td align="right" style="font-size:15px; font-weight:700; color:#0d9488;">${amountPaid}</td>
+                        <td align="right" style="font-size:15px; font-weight:700; color:#0d9488;">${amountPaid}</td>
                       </tr>
                     </table>
                   </td>
@@ -134,7 +142,7 @@ export const patientBookingTemplate = ({
         <table cellpadding="0" cellspacing="0" width="100%" style="background:#f0fdf9; border:1px solid #ccfbf1; border-radius:10px; margin-bottom:28px;">
           <tr>
             <td style="padding:14px 16px; font-size:12px; color:#475569; line-height:1.7;">
-              🔒 Please arrive on time for your appointment. If you need to cancel or reschedule, contact us at least 24 hours in advance. Your personal data is secured and private.
+              🔒 Please join a few minutes before your appointment. You can reschedule or cancel from your dashboard up to 24 hours before it starts. We'll remind you 24 hours and 1 hour before. Your personal data is secured and private.
             </td>
           </tr>
         </table>
