@@ -2,7 +2,7 @@ import Booking from "models/BookingSchema";
 import Stripe from "stripe";
 import { winston_logger } from "@utils/logger";
 import { detectPaymentProvider } from "@utils/paymentProvider";
-import { fitsStripeLimit, toStripeUnitAmount } from "@utils/stripeAmount";
+import { fitsStripeLimit, toStripeUnitAmount, unitsPerMajor } from "@utils/stripeAmount";
 import { holdSlot, releaseHold } from "Services/schedulingService";
 import { formatAppointment } from "@utils/calendar";
 
@@ -13,9 +13,10 @@ interface BookingInterface {
     /** Chosen slot start (ISO, UTC). */
     start?: string;
     patientTimezone?: string;
+    policyVersion?: string;
 }
 
-export const bookingSessionService = async ({ doctorId, userId, ip, start, patientTimezone }: BookingInterface) => {
+export const bookingSessionService = async ({ doctorId, userId, ip, start, patientTimezone, policyVersion }: BookingInterface) => {
     const stripeKey: string = process.env.STRIPE_SECRET_KEY || "";
     const devUrl: string = process.env.DEV_CLIENT_URL || "";
     const prodUrl: string = process.env.PROD_CLIENT_URL || "";
@@ -27,7 +28,9 @@ export const bookingSessionService = async ({ doctorId, userId, ip, start, patie
         const { currency, exchangeRate, countryCode, provider } = await detectPaymentProvider(ip);
 
         // Reserve the time first, so two patients can never pay for the same slot.
-        const { booking, doctor, user } = await holdSlot({ doctorId, userId, start, patientTimezone });
+        const { booking, doctor, user } = await holdSlot({ doctorId, userId, start, patientTimezone, policyVersion });
+        // The final price (doctor's price + cancellation fee), fixed when the slot was held.
+        const priceUsd = (booking.pricing?.patientPriceCents ?? 0) / 100;
         holdId = booking._id;
         const when = formatAppointment(booking.appointmentStart!, patientTimezone || booking.doctorTimezone);
 
@@ -66,8 +69,8 @@ export const bookingSessionService = async ({ doctorId, userId, ip, start, patie
 
         // Charge in the visitor's currency when Stripe can; otherwise fall back
         // to USD (currency not enabled on the account, or amount over Stripe's limit).
-        const usdAmount = toStripeUnitAmount(doctor.ticketPrice, 'USD');
-        const localAmount = toStripeUnitAmount(doctor.ticketPrice * exchangeRate, currency);
+        const usdAmount = toStripeUnitAmount(priceUsd, 'USD');
+        const localAmount = toStripeUnitAmount(priceUsd * exchangeRate, currency);
         let session: Awaited<ReturnType<typeof createSession>>;
         let chargedCurrency = 'USD';
         if (currency.toUpperCase() === 'USD' || !fitsStripeLimit(localAmount)) {
@@ -85,12 +88,13 @@ export const bookingSessionService = async ({ doctorId, userId, ip, start, patie
 
         // Same shape the Flutterwave flow stores, so dashboards and emails can show the fee.
         const paymentDetail = {
-            baseAmount: Number(doctor.ticketPrice),
+            baseAmount: priceUsd,
             baseCurrency: 'USD',
             customerCurrency: chargedCurrency,
             exchangeRate: chargedCurrency === 'USD' ? 1 : exchangeRate,
             ipAddress: ip,
-            amountPaid: chargedCurrency === 'USD' ? Number(doctor.ticketPrice) : Number(doctor.ticketPrice) * exchangeRate,
+            // What Stripe charges, in the charged currency's major units.
+            amountPaid: chargedCurrency === 'USD' ? usdAmount / 100 : localAmount / unitsPerMajor(chargedCurrency),
         };
 
         await Booking.updateOne({ _id: booking._id }, { sessionId: session.id, paymentPlatform: 'stp', paymentDetail });

@@ -23,6 +23,9 @@ const DoctorSchema = new mongoose.Schema<DoctorSchemaInterface>({
     },
   },
   ticketPrice: { type: Number },
+  /** The cancellation and payout policy version the doctor has read (see config/refunds). */
+  policyAcknowledgedVersion: { type: String },
+  policyAcknowledgedAt: { type: Date },
   role: {
     type: String,
     enum: ["doctor", "admin"],

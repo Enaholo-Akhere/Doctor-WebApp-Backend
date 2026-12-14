@@ -1,7 +1,7 @@
 import express from 'express';
 import { sanitizedUser } from 'Middleware/sanitized';
 import { bookingSessionController, getBookingBySession } from 'Controllers/Bookings/StripeBookingController';
-import { availabilityController, calendarController, cancelController, policyController, rescheduleController } from 'Controllers/Bookings/scheduleController';
+import { availabilityController, calendarController, cancelController, cancellationPolicyController, policyController, rescheduleController } from 'Controllers/Bookings/scheduleController';
 import { flutterInitialPayment, flutterwaveWebhook, verifyFlutterwavePayment } from 'Controllers/Bookings/flutterwaveBookingController';
 
 const router = express.Router();
@@ -13,6 +13,7 @@ router.post('/checkout-session/:doctorId', sanitizedUser, bookingSessionControll
 router.get('/session/:sessionId', sanitizedUser, getBookingBySession);
 
 // Scheduling
+router.get('/cancellation-policy', cancellationPolicyController);
 router.get('/availability/:doctorId', availabilityController);
 router.get('/:id/policy', sanitizedUser, policyController);
 router.get('/:id/calendar', sanitizedUser, calendarController);

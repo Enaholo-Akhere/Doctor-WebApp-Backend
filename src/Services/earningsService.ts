@@ -2,16 +2,21 @@ import mongoose from 'mongoose';
 import Booking from 'models/BookingSchema';
 import Earning, { EarningDoc } from 'models/EarningSchema';
 import Payout, { PayoutCycle } from 'models/PayoutSchema';
+import Refund from 'models/RefundSchema';
 import { PAYOUTS } from 'config/payouts';
+import { patientPaidUsdCents } from 'Services/pricingService';
+import { syncFundForBooking } from 'Services/cancellationFundService';
 import { winston_logger } from '@utils/logger';
+import { toCsv } from '@utils/csv';
 
 /**
  * The doctor earnings ledger and the monthly payout cycle.
  *
  * Money rules (see config/payouts.ts):
- * - The doctor's price is in USD. Each paid booking earns the doctor
- *   price × (1 − commission); CareConnect keeps the commission and pays the
- *   payment processors' fees out of it.
+ * - Prices are in USD. Patients pay the doctor's price plus a cancellation
+ *   fee; the fee goes to the Cancellation fee account, never into the split.
+ * - From the doctor's price the processor's fee comes off first; the doctor
+ *   earns 70% of the rest and CareConnect keeps 30% (see shareOfBooking).
  * - An earning can be paid once the consultation has ended and the hold has passed.
  * - On the payout day each month, every doctor's ready earnings go onto one
  *   statement, which an admin pays and marks as paid.
@@ -47,10 +52,12 @@ export const nextPayoutDate = (now = new Date()) => {
     return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, PAYOUTS.payoutDay));
 };
 
-/** Splits a fee into CareConnect's commission and the doctor's share. */
-export const splitFee = (grossCents: number, rate = PAYOUTS.commissionRate) => {
-    const commissionCents = Math.round(grossCents * rate);
-    return { grossCents, commissionRate: rate, commissionCents, amountCents: grossCents - commissionCents };
+/** Splits what's left after the processor fee: CareConnect's commission and the doctor's share. */
+export const splitFee = (grossCents: number, rate = PAYOUTS.commissionRate, processorFeeCents = 0) => {
+    const processor = Math.min(Math.max(processorFeeCents, 0), Math.max(grossCents, 0));
+    const net = Math.max(grossCents - processor, 0);
+    const commissionCents = Math.round(net * rate);
+    return { grossCents, processorFeeCents: processor, commissionRate: rate, commissionCents, amountCents: net - commissionCents };
 };
 
 type BookingLike = {
@@ -58,6 +65,9 @@ type BookingLike = {
     doctor: mongoose.Types.ObjectId;
     ticketPrice?: string | number;
     paymentDetail?: { baseAmount?: number } | null;
+    pricing?: { patientPriceCents?: number; feeCents?: number } | null;
+    payment?: { processorFeeCents?: number } | null;
+    refund?: { percent?: number } | null;
     appointmentStart?: Date | null;
     appointmentEnd?: Date | null;
     needsReschedule?: boolean | null;
@@ -65,12 +75,27 @@ type BookingLike = {
     status?: string;
 };
 
-/** The fee in USD cents: the base price stored at payment, or the booking's price. */
-export const grossCentsOf = (b: BookingLike) => {
-    const base = Number(b.paymentDetail?.baseAmount);
-    if (Number.isFinite(base) && base > 0) return toCents(base);
-    const price = Number(b.ticketPrice);
-    return Number.isFinite(price) && price > 0 ? toCents(price) : 0;
+/** What the patient paid in USD cents: the final price stored at payment, or the booking's price. */
+export const grossCentsOf = (b: BookingLike) => patientPaidUsdCents(b);
+
+/**
+ * Where a booking's money goes, given what has been refunded (USD cents):
+ *   kept      = paid − refunded
+ *   fund      = the cancellation fee, as far as `kept` covers it
+ *   gross     = kept − fund              (the doctor's price that was kept)
+ *   processor = the processor's fee, out of gross; any rest is paid by the fund
+ *   doctor    = (gross − processor) × 70%, CareConnect the other 30%
+ * Bookings from before pricing existed have no fee and no recorded processor fee.
+ */
+export const shareOfBooking = (b: BookingLike, refundedUsdCents: number, rate = PAYOUTS.commissionRate) => {
+    const paid = patientPaidUsdCents(b);
+    const feeCents = Math.min(Math.max(b.pricing?.feeCents ?? 0, 0), paid);
+    const processor = Math.max(b.payment?.processorFeeCents ?? 0, 0);
+    const kept = paid - Math.min(Math.max(refundedUsdCents, 0), paid);
+    const fundKeepsCents = Math.min(feeCents, kept);
+    const gross = kept - fundKeepsCents;
+    const split = splitFee(gross, rate, processor);
+    return { ...split, paidCents: paid, feeCents, fundKeepsCents, processorFromFundCents: processor - split.processorFeeCents };
 };
 
 /** When the earning may be paid: consultation end + hold. Null while it has no time. */
@@ -82,27 +107,55 @@ export const availableAtOf = (b: BookingLike) => {
 
 const isDuplicateKey = (err: unknown) => (err as { code?: number })?.code === 11000;
 
+/** Refunds that count against a booking: all but those an admin gave up on. */
+const refundedUsdCentsOf = async (bookingId: mongoose.Types.ObjectId) => {
+    const [row] = await Refund.aggregate<{ total: number }>([
+        { $match: { booking: bookingId, status: { $ne: 'cancelled' } } },
+        { $group: { _id: null, total: { $sum: '$usdCents' } } },
+    ]);
+    return row?.total ?? 0;
+};
+
+const sameAmounts = (a: { grossCents: number; processorFeeCents?: number; commissionCents: number; amountCents: number }, b: typeof a) =>
+    a.grossCents === b.grossCents && (a.processorFeeCents ?? 0) === (b.processorFeeCents ?? 0) && a.commissionCents === b.commissionCents && a.amountCents === b.amountCents;
+
 /**
- * Makes the ledger match a booking. Safe to call any number of times:
- * - paid and active: the booking line exists, and its ready date follows the appointment
- * - cancelled before payout: the line is voided
- * - cancelled after it went onto a statement: a negative adjustment, taken off the next payout
+ * Makes the doctor's ledger and the Cancellation fee account match a booking.
+ * Safe to call any number of times, from anywhere:
+ * - paid: one booking line with the doctor's share (after refunds and fees)
+ * - not on a statement yet: the line is updated in place, or voided if nothing is left
+ * - already on a statement or paid out: an adjustment for the difference,
+ *   taken off (or added to) the next payout
+ * A cancelled booking with no refund decision (made before refunds existed) earns nothing.
  */
 export const syncEarningForBooking = async (bookingId: unknown, now = new Date()): Promise<EarningDoc | null> => {
     const booking = (await Booking.findById(bookingId).lean()) as BookingLike | null;
     if (!booking || !booking.isPaid) return null;
     const cancelled = booking.status === 'cancelled';
+    const legacyCancel = cancelled && booking.refund?.percent === undefined;
 
     let earning = await Earning.findOne({ booking: booking._id, type: 'booking' });
+    const rate = earning?.commissionRate ?? PAYOUTS.commissionRate;
+    const share = shareOfBooking(booking, legacyCancel ? patientPaidUsdCents(booking) : await refundedUsdCentsOf(booking._id), rate);
+    const target = { grossCents: share.grossCents, processorFeeCents: share.processorFeeCents, commissionRate: rate, commissionCents: share.commissionCents, amountCents: share.amountCents };
+    const nothingLeft = target.amountCents <= 0 && target.grossCents <= 0;
+
+    await syncFundForBooking({
+        bookingId: booking._id,
+        paid: true,
+        feeCents: share.feeCents,
+        fundKeepsCents: share.fundKeepsCents,
+        processorFromFundCents: share.processorFromFundCents,
+    });
 
     if (!earning) {
-        if (cancelled) return null;
+        if (nothingLeft) return null;
         try {
             earning = await Earning.create({
                 doctor: booking.doctor,
                 booking: booking._id,
                 type: 'booking',
-                ...splitFee(grossCentsOf(booking)),
+                ...target,
                 status: 'pending',
                 availableAt: availableAtOf(booking),
                 appointmentStart: booking.appointmentStart ?? null,
@@ -115,53 +168,64 @@ export const syncEarningForBooking = async (bookingId: unknown, now = new Date()
         }
     }
 
-    if (!cancelled) {
-        if (earning.status !== 'pending') return earning;
+    // Not on a statement yet: the line itself follows the booking.
+    if (earning.status === 'pending' || earning.status === 'void') {
         const availableAt = availableAtOf(booking);
         const start = booking.appointmentStart ?? null;
-        if (earning.availableAt?.getTime() !== availableAt?.getTime() || earning.appointmentStart?.getTime() !== start?.getTime()) {
-            return Earning.findOneAndUpdate(
+        if (nothingLeft) {
+            if (earning.status === 'void') return earning;
+            const voided = await Earning.findOneAndUpdate(
                 { _id: earning._id, status: 'pending' },
-                { $set: { availableAt, appointmentStart: start } },
+                { $set: { status: 'void', voidedAt: now, note: cancelled ? 'Booking cancelled and refunded' : 'Refunded in full' } },
                 { new: true }
             );
+            if (voided) return voided;
+            earning = (await Earning.findById(earning._id))!;
+        } else {
+            const unchanged =
+                earning.status === 'pending' &&
+                sameAmounts(earning, target) &&
+                earning.availableAt?.getTime() === availableAt?.getTime() &&
+                earning.appointmentStart?.getTime() === start?.getTime();
+            if (unchanged) return earning;
+            const updated = await Earning.findOneAndUpdate(
+                { _id: earning._id, status: { $in: ['pending', 'void'] } },
+                { $set: { ...target, status: 'pending', availableAt, appointmentStart: start }, $unset: { voidedAt: 1 } },
+                { new: true }
+            );
+            if (updated) return updated;
+            earning = (await Earning.findById(earning._id))!;
         }
-        return earning;
     }
 
-    // Cancelled.
-    if (earning.status === 'void') return earning;
-    if (earning.status === 'pending') {
-        const voided = await Earning.findOneAndUpdate(
-            { _id: earning._id, status: 'pending' },
-            { $set: { status: 'void', voidedAt: now, note: 'Booking cancelled' } },
-            { new: true }
-        );
-        if (voided) return voided;
-        // It went onto a statement in the meantime: fall through to a reversal.
-        earning = (await Earning.findById(earning._id))!;
+    // On a statement or paid: add an adjustment for whatever changed.
+    const lines = await Earning.find({ booking: booking._id, status: { $ne: 'void' } }).lean();
+    const sum = (k: 'grossCents' | 'processorFeeCents' | 'commissionCents' | 'amountCents') => lines.reduce((s, l) => s + (l[k] ?? 0), 0);
+    const current = { grossCents: sum('grossCents'), processorFeeCents: sum('processorFeeCents'), commissionCents: sum('commissionCents'), amountCents: sum('amountCents') };
+    if (sameAmounts(current, target)) return earning;
+    try {
+        await Earning.create({
+            doctor: earning.doctor,
+            booking: earning.booking,
+            type: 'adjustment',
+            // Keyed by the number of lines, so two syncs at once make one adjustment.
+            key: `${String(booking._id)}:adj:${lines.length}`,
+            grossCents: target.grossCents - current.grossCents,
+            processorFeeCents: target.processorFeeCents - current.processorFeeCents,
+            commissionRate: rate,
+            commissionCents: target.commissionCents - current.commissionCents,
+            amountCents: target.amountCents - current.amountCents,
+            status: 'pending',
+            availableAt: now,
+            note: nothingLeft ? 'Booking cancelled after it was added to a payout' : 'Refund after it was added to a payout',
+        });
+    } catch (err) {
+        if (!isDuplicateKey(err)) throw err;
     }
-
-    // Already on a statement or paid: claim the reversal once, then add a negative line.
-    const claimed = await Earning.findOneAndUpdate(
-        { _id: earning._id, reversedAt: { $exists: false } },
-        { $set: { reversedAt: now } },
-        { new: true }
-    );
-    if (!claimed) return earning;
-    await Earning.create({
-        doctor: earning.doctor,
-        booking: earning.booking,
-        type: 'adjustment',
-        grossCents: -earning.grossCents,
-        commissionRate: earning.commissionRate,
-        commissionCents: -earning.commissionCents,
-        amountCents: -earning.amountCents,
-        status: 'pending',
-        availableAt: now,
-        note: 'Booking cancelled after it was added to a payout',
-    });
-    return claimed;
+    if (nothingLeft) {
+        await Earning.updateOne({ _id: earning._id, reversedAt: { $exists: false } }, { $set: { reversedAt: now } });
+    }
+    return Earning.findById(earning._id);
 };
 
 /** Ledger updates never block the booking itself: failures are logged and fixed by the monthly reconcile. */
@@ -219,7 +283,7 @@ export const runPayoutCycle = async (now = new Date()) => {
         try {
             const res = await Payout.findOneAndUpdate(
                 { doctor, period },
-                { $setOnInsert: { doctor, period, cutoff, status: 'due', amountCents: 0, grossCents: 0, commissionCents: 0, earningCount: 0 } },
+                { $setOnInsert: { doctor, period, cutoff, status: 'due', amountCents: 0, grossCents: 0, processorFeeCents: 0, commissionCents: 0, earningCount: 0 } },
                 { upsert: true, new: true, includeResultMetadata: true }
             );
             payout = res.value!;
@@ -231,13 +295,30 @@ export const runPayoutCycle = async (now = new Date()) => {
         if (!payout || payout.status === 'paid') continue;
 
         await Earning.updateMany({ doctor, ...ready }, { $set: { status: 'in_payout', payout: payout._id } });
-        const [t] = await Earning.aggregate<{ amount: number; gross: number; commission: number; n: number }>([
+        const [t] = await Earning.aggregate<{ amount: number; gross: number; processor: number; commission: number; n: number }>([
             { $match: { payout: payout._id } },
-            { $group: { _id: null, amount: { $sum: '$amountCents' }, gross: { $sum: '$grossCents' }, commission: { $sum: '$commissionCents' }, n: { $sum: 1 } } },
+            {
+                $group: {
+                    _id: null,
+                    amount: { $sum: '$amountCents' },
+                    gross: { $sum: '$grossCents' },
+                    processor: { $sum: { $ifNull: ['$processorFeeCents', 0] } },
+                    commission: { $sum: '$commissionCents' },
+                    n: { $sum: 1 },
+                },
+            },
         ]);
         await Payout.updateOne(
             { _id: payout._id },
-            { $set: { amountCents: t?.amount ?? 0, grossCents: t?.gross ?? 0, commissionCents: t?.commission ?? 0, earningCount: t?.n ?? 0 } }
+            {
+                $set: {
+                    amountCents: t?.amount ?? 0,
+                    grossCents: t?.gross ?? 0,
+                    processorFeeCents: t?.processor ?? 0,
+                    commissionCents: t?.commission ?? 0,
+                    earningCount: t?.n ?? 0,
+                },
+            }
         );
         statementCount += 1;
         totalCents += t?.amount ?? 0;
@@ -293,6 +374,7 @@ export const doctorEarningsSummary = async (doctorId: string | mongoose.Types.Ob
         onStatement: number;
         paid: number;
         gross: number;
+        processor: number;
         commission: number;
         consultations: number;
     }>([
@@ -308,6 +390,7 @@ export const doctorEarningsSummary = async (doctorId: string | mongoose.Types.Ob
                 onStatement: { $sum: { $cond: [{ $eq: ['$status', 'in_payout'] }, '$amountCents', 0] } },
                 paid: { $sum: { $cond: [{ $eq: ['$status', 'paid'] }, '$amountCents', 0] } },
                 gross: { $sum: '$grossCents' },
+                processor: { $sum: { $ifNull: ['$processorFeeCents', 0] } },
                 commission: { $sum: '$commissionCents' },
                 consultations: { $sum: { $cond: [{ $eq: ['$type', 'booking'] }, 1, 0] } },
             },
@@ -326,6 +409,7 @@ export const doctorEarningsSummary = async (doctorId: string | mongoose.Types.Ob
         onStatementCents: row?.onStatement ?? 0,
         paidCents: row?.paid ?? 0,
         lifetimeGrossCents: row?.gross ?? 0,
+        lifetimeProcessorFeeCents: row?.processor ?? 0,
         lifetimeCommissionCents: row?.commission ?? 0,
         consultations: row?.consultations ?? 0,
         lastPayout: lastPaid ? { amountCents: lastPaid.amountCents, paidAt: lastPaid.paidAt, period: lastPaid.period } : null,
@@ -342,7 +426,7 @@ export const doctorEarningsList = async (doctorId: string, page = 1) => {
             .sort({ createdAt: -1 })
             .skip((p - 1) * PAGE)
             .limit(PAGE)
-            .populate({ path: 'booking', select: 'user appointmentStart status', populate: { path: 'user', select: 'name photo' } })
+            .populate({ path: 'booking', select: 'user appointmentStart status cancelledBy refund.status refund.percent', populate: { path: 'user', select: 'name photo' } })
             .populate({ path: 'payout', select: 'period status paidAt' })
             .lean(),
         Earning.countDocuments({ doctor }),
@@ -352,3 +436,137 @@ export const doctorEarningsList = async (doctorId: string, page = 1) => {
 
 export const doctorPayouts = (doctorId: string) =>
     Payout.find({ doctor: asId(doctorId) }).sort({ period: -1 }).select('-paidBy').lean();
+
+export type EarningsRange = 'this_month' | 'last_month' | '3m' | '6m' | '12m' | 'all';
+export const EARNINGS_RANGES: EarningsRange[] = ['this_month', 'last_month', '3m', '6m', '12m', 'all'];
+
+/** [from, to) for a range, by consultation month (UTC). `all` has no lower bound. */
+export const rangeBounds = (range: EarningsRange, now = new Date()) => {
+    const y = now.getUTCFullYear();
+    const m = now.getUTCMonth();
+    const month = (offset: number) => new Date(Date.UTC(y, m + offset, 1));
+    switch (range) {
+        case 'this_month':
+            return { from: month(0), to: month(1) };
+        case 'last_month':
+            return { from: month(-1), to: month(0) };
+        case '3m':
+            return { from: month(-2), to: month(1) };
+        case '6m':
+            return { from: month(-5), to: month(1) };
+        case '12m':
+            return { from: month(-11), to: month(1) };
+        default:
+            return { from: null, to: month(1) };
+    }
+};
+
+/**
+ * Earnings accrued in a period, by consultation date (or the date it was
+ * recorded, for consultations without a time), with a month-by-month series.
+ */
+export const doctorEarningsForRange = async (doctorId: string | mongoose.Types.ObjectId, range: EarningsRange, now = new Date()) => {
+    const doctor = asId(doctorId);
+    const { from, to } = rangeBounds(range, now);
+    const when = { $ifNull: ['$appointmentStart', '$createdAt'] };
+    const inRange = from
+        ? { $and: [{ $gte: [when, from] }, { $lt: [when, to] }] }
+        : { $lt: [when, to] };
+    const rows = await Earning.aggregate<{
+        _id: string;
+        amount: number;
+        gross: number;
+        processor: number;
+        commission: number;
+        consultations: number;
+        adjustments: number;
+        paid: number;
+    }>([
+        { $match: { doctor, status: { $ne: 'void' } } },
+        { $match: { $expr: inRange } },
+        {
+            $group: {
+                _id: { $dateToString: { format: '%Y-%m', date: when } },
+                amount: { $sum: '$amountCents' },
+                gross: { $sum: '$grossCents' },
+                processor: { $sum: { $ifNull: ['$processorFeeCents', 0] } },
+                commission: { $sum: '$commissionCents' },
+                consultations: { $sum: { $cond: [{ $eq: ['$type', 'booking'] }, 1, 0] } },
+                adjustments: { $sum: { $cond: [{ $eq: ['$type', 'adjustment'] }, '$amountCents', 0] } },
+                paid: { $sum: { $cond: [{ $eq: ['$status', 'paid'] }, '$amountCents', 0] } },
+            },
+        },
+        { $sort: { _id: 1 } },
+    ]);
+    const total = rows.reduce(
+        (t, r) => ({
+            earnedCents: t.earnedCents + r.amount,
+            grossCents: t.grossCents + r.gross,
+            processorFeeCents: t.processorFeeCents + r.processor,
+            commissionCents: t.commissionCents + r.commission,
+            consultations: t.consultations + r.consultations,
+            paidCents: t.paidCents + r.paid,
+        }),
+        { earnedCents: 0, grossCents: 0, processorFeeCents: 0, commissionCents: 0, consultations: 0, paidCents: 0 }
+    );
+
+    // A month for every month in the range (up to 12 for `all`), empty ones included.
+    const months: { period: string; earnedCents: number; consultations: number }[] = [];
+    const byPeriod = new Map(rows.map((r) => [r._id, r]));
+    const start = from ?? (rows[0] ? new Date(`${rows[0]._id}-01T00:00:00Z`) : new Date(to.getTime() - 1));
+    const first = range === 'all' ? new Date(Math.max(start.getTime(), Date.UTC(to.getUTCFullYear(), to.getUTCMonth() - 12, 1))) : start;
+    for (let d = new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth(), 1)); d < to; d = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1))) {
+        const period = periodOf(d);
+        const r = byPeriod.get(period);
+        months.push({ period, earnedCents: r?.amount ?? 0, consultations: r?.consultations ?? 0 });
+    }
+    return { range, from, to, currency: PAYOUTS.currency, ...total, outstandingCents: total.earnedCents - total.paidCents, months };
+};
+
+const money = (cents: number) => (cents / 100).toFixed(2);
+const STATUS_LABEL: Record<string, string> = { pending: 'Not paid yet', in_payout: 'On a statement', paid: 'Paid', void: 'Cancelled' };
+
+/**
+ * The doctor's earnings in a period as CSV: one row per consultation or
+ * adjustment, with the price, processing fee, commission and their share.
+ * Amounts in USD. Cancelled (voided) lines are included so totals can be traced.
+ */
+export const doctorEarningsCsv = async (doctorId: string | mongoose.Types.ObjectId, range: EarningsRange, now = new Date()) => {
+    const doctor = asId(doctorId);
+    const { from, to } = rangeBounds(range, now);
+    const when = { $ifNull: ['$appointmentStart', '$createdAt'] };
+    const ids = await Earning.aggregate<{ _id: mongoose.Types.ObjectId }>([
+        { $match: { doctor } },
+        { $match: { $expr: from ? { $and: [{ $gte: [when, from] }, { $lt: [when, to] }] } : { $lt: [when, to] } } },
+        { $project: { _id: 1 } },
+    ]);
+    const lines = await Earning.find({ _id: { $in: ids.map((i) => i._id) } })
+        .sort({ appointmentStart: 1, createdAt: 1 })
+        .populate({ path: 'booking', select: 'user status cancelledBy refund', populate: { path: 'user', select: 'name' } })
+        .populate({ path: 'payout', select: 'period status' })
+        .lean();
+
+    const header = ['Consultation date (UTC)', 'Patient', 'Type', 'Your price (USD)', 'Payment processing (USD)', 'CareConnect commission (USD)', 'You earn (USD)', 'Status', 'Payout month', 'Cancellation / refund', 'Note'];
+    const rows = lines.map((e: any) => {
+        const b = e.booking;
+        const cancel = b?.status === 'cancelled' ? `${b.cancelledBy === 'doctor' ? 'Doctor' : 'Patient'} cancelled${b.refund?.percent != null ? `, ${b.refund.percent}% refunded` : ''}` : '';
+        const date = e.appointmentStart ?? e.createdAt;
+        return [
+            date ? new Date(date).toISOString().slice(0, 16).replace('T', ' ') : '',
+            b?.user?.name ?? '',
+            e.type === 'adjustment' ? 'Adjustment' : 'Consultation',
+            money(e.grossCents ?? 0),
+            money(e.processorFeeCents ?? 0),
+            money(e.commissionCents ?? 0),
+            money(e.amountCents ?? 0),
+            STATUS_LABEL[e.status] ?? e.status,
+            e.payout?.period ?? '',
+            cancel,
+            e.note ?? '',
+        ];
+    });
+    const counted = lines.filter((e: any) => e.status !== 'void');
+    const sum = (k: string) => counted.reduce((t: number, e: any) => t + (e[k] ?? 0), 0);
+    rows.push(['Total (excluding cancelled)', '', '', money(sum('grossCents')), money(sum('processorFeeCents')), money(sum('commissionCents')), money(sum('amountCents')), '', '', '', '']);
+    return toCsv(header, rows);
+};

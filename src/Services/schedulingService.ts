@@ -5,6 +5,12 @@ import Booking from 'models/BookingSchema';
 import Doctor from 'models/DoctorSchema';
 import User from 'models/UserSchema';
 import { SCHEDULING } from 'config/scheduling';
+import { issueRefund, refundQuote } from 'Services/refundService';
+import type { RefundReason } from 'models/RefundSchema';
+import { winston_logger } from '@utils/logger';
+import { estimateProcessorFeeCents, patientPaidUsdCents, priceFor, getCancellationFeeRate } from 'Services/pricingService';
+import type { PaymentFacts } from 'Services/paymentFacts';
+import { REFUNDS } from 'config/refunds';
 
 /**
  * Appointment scheduling: turns a doctor's weekly hours into bookable slots,
@@ -252,15 +258,22 @@ export const holdSlot = async ({
     userId,
     start,
     patientTimezone,
+    policyVersion,
     now = new Date(),
 }: {
     doctorId: string;
     userId: string;
     start: string | Date | undefined;
     patientTimezone?: string;
+    /** The cancellation policy version the patient agreed to at checkout. */
+    policyVersion?: string;
     now?: Date;
 }) => {
     if (!start) throw new SchedulingError('Please choose an appointment time');
+    if (!policyVersion) throw new SchedulingError('Please agree to the cancellation policy to continue');
+    if (policyVersion !== REFUNDS.policyVersion) {
+        throw new SchedulingError('Our cancellation policy has been updated. Please review it and try again.', 409);
+    }
     const doctor = await loadBookableDoctor(doctorId);
     const user = await User.findById(userId);
     if (!user) throw new SchedulingError('User not found', 404);
@@ -287,6 +300,8 @@ export const holdSlot = async ({
             doctor: doctor._id,
             user: user._id,
             ticketPrice: doctor.ticketPrice,
+            // The price is fixed when checkout starts; a later change to the fee doesn't affect it.
+            pricing: { ...priceFor(doctor.ticketPrice, await getCancellationFeeRate()), policyVersion, policyAcceptedAt: now },
             // Replaced by the payment provider's session / tx_ref once checkout is created.
             sessionId: `hold-${_id}`,
             status: 'pending',
@@ -308,17 +323,38 @@ export const holdSlot = async ({
 /** Checkout could not be created: give the slot back. */
 export const releaseHold = (bookingId: unknown) => Booking.deleteOne({ _id: bookingId, isPaid: false });
 
+/** The processor facts to store: the real fee when known, else an estimate (marked as such). */
+const paymentSet = (booking: { paymentPlatform?: string; payment?: { paymentIntentId?: string; transactionId?: string } } & Parameters<typeof patientPaidUsdCents>[0], facts: PaymentFacts) => {
+    const set: Record<string, unknown> = {};
+    // Bookings sold before pricing existed keep the old split (no processor fee taken out).
+    if ((booking as { pricing?: { patientPriceCents?: number } }).pricing?.patientPriceCents) {
+        const fee = facts.processorFeeCents ?? estimateProcessorFeeCents(booking.paymentPlatform, patientPaidUsdCents(booking));
+        set['payment.processorFeeCents'] = fee;
+        set['payment.processorFeeSource'] = facts.processorFeeCents !== undefined ? facts.processorFeeSource ?? 'actual' : 'estimate';
+    }
+    if (facts.paymentIntentId) set['payment.paymentIntentId'] = facts.paymentIntentId;
+    if (facts.transactionId) set['payment.transactionId'] = facts.transactionId;
+    return set;
+};
+
 /**
  * The one place a payment turns a pending booking into a confirmed
  * appointment (Stripe webhook, Flutterwave webhook and Flutterwave verify all
  * call it). Idempotent: only the first call returns `firstTime: true`.
  */
-export const confirmPaidBooking = async (filter: Record<string, unknown>, now = new Date()) => {
+export const confirmPaidBooking = async (filter: Record<string, unknown>, now = new Date(), facts: PaymentFacts = {}) => {
     const booking = await Booking.findOne(filter);
     if (!booking) return { booking: null, firstTime: false };
-    if (booking.isPaid && booking.confirmedAt) return { booking, firstTime: false };
+    if (booking.isPaid && booking.confirmedAt) {
+        // A later delivery may bring the real processor fee: record it once.
+        if (facts.processorFeeSource === 'actual' && booking.pricing?.patientPriceCents && booking.payment?.processorFeeSource !== 'actual') {
+            await Booking.updateOne({ _id: booking._id }, { $set: paymentSet(booking, facts) });
+            await syncEarningSafely(booking._id);
+        }
+        return { booking, firstTime: false };
+    }
 
-    const set: Record<string, unknown> = { isPaid: true, status: 'approved', confirmedAt: now };
+    const set: Record<string, unknown> = { isPaid: true, status: 'approved', confirmedAt: now, ...paymentSet(booking, facts) };
     const unset: Record<string, 1> = { holdExpiresAt: 1 };
 
     if (booking.appointmentStart) {
@@ -353,7 +389,7 @@ export const confirmPaidBooking = async (filter: Record<string, unknown>, now = 
         confirmed = await Booking.findOneAndUpdate(
             { _id: booking._id, confirmedAt: { $exists: false } },
             {
-                $set: { isPaid: true, status: 'approved', confirmedAt: now, needsReschedule: true },
+                $set: { isPaid: true, status: 'approved', confirmedAt: now, needsReschedule: true, ...paymentSet(booking, facts) },
                 $unset: { holdExpiresAt: 1, slotKey: 1, appointmentStart: 1, appointmentEnd: 1 },
             },
             { new: true }
@@ -372,7 +408,11 @@ export const confirmPaidBooking = async (filter: Record<string, unknown>, now = 
 
 const hoursUntil = (date: Date, now: Date) => (date.getTime() - now.getTime()) / 3_600_000;
 
-/** What the patient may still do with a booking (shared with the UI via the API). */
+/**
+ * What the patient may still do with a booking (shared with the UI via the API).
+ * Moving it is free up to the cutoff; cancelling is possible until it starts,
+ * with the refund the cancellation policy gives (see refundService.refundQuote).
+ */
 export const changePolicy = (
     b: { appointmentStart?: Date | null; needsReschedule?: boolean | null; rescheduleCount?: number | null; status: string; isPaid: boolean },
     now = new Date()
@@ -385,8 +425,8 @@ export const changePolicy = (
     if (hours < SCHEDULING.changeCutoffHours) {
         return {
             canReschedule: false,
-            canCancel: false,
-            reason: `Changes are only possible up to ${SCHEDULING.changeCutoffHours} hours before the appointment. Please contact support.`,
+            canCancel: true,
+            reason: `Appointments can only be moved up to ${SCHEDULING.changeCutoffHours} hours before they start. You can still cancel.`,
         };
     }
     if ((b.rescheduleCount ?? 0) >= SCHEDULING.maxReschedules) {
@@ -465,7 +505,11 @@ export const rescheduleBooking = async ({
     }
 };
 
-/** Patient cancels. Frees the slot; refunds are handled separately. */
+/**
+ * Patient cancels. Frees the slot and refunds what the cancellation policy
+ * gives (refundQuote): the refund is recorded with the cancellation and sent
+ * to Stripe / Flutterwave straight away; a failure is retried.
+ */
 export const cancelBookingByPatient = async ({
     bookingId,
     userId,
@@ -479,10 +523,8 @@ export const cancelBookingByPatient = async ({
 }) => {
     const booking = await loadOwnBooking(bookingId, userId);
     if (booking.status === 'cancelled') throw new SchedulingError('This appointment is already cancelled.');
-    if (booking.isPaid) {
-        const policy = changePolicy(booking, now);
-        if (!policy.canCancel) throw new SchedulingError(policy.reason || 'This appointment cannot be cancelled.');
-    }
+    const quote = refundQuote(booking, now);
+    if (booking.isPaid && !quote.canCancel) throw new SchedulingError(quote.message || 'This appointment cannot be cancelled.');
     const updated = await Booking.findOneAndUpdate(
         { _id: booking._id, status: { $ne: 'cancelled' } },
         {
@@ -492,17 +534,36 @@ export const cancelBookingByPatient = async ({
         { new: true }
     );
     if (!updated) throw new SchedulingError('This appointment is already cancelled.');
-    await syncEarningSafely(updated._id);
-    return { booking: updated };
+    const refund = updated.isPaid ? await refundForCancellation(updated._id, quote.percent, quote.reason ?? 'patient_early', { role: 'patient', id: userId }, now) : null;
+    return { booking: (await Booking.findById(updated._id)) ?? updated, refund, quote };
 };
 
-/** Doctor declines or cancels: free the slot too. */
-export const releaseSlotForCancellation = async (bookingId: unknown, by: 'doctor' | 'system', now = new Date()) => {
+/** The one refund a cancellation gets. Never blocks the cancellation: a failure is logged and retried. */
+const refundForCancellation = async (
+    bookingId: unknown,
+    percent: number,
+    reason: RefundReason,
+    initiatedBy: { role: 'patient' | 'doctor' | 'system'; id?: string | null },
+    now: Date
+) => {
+    try {
+        return await issueRefund({ bookingId, percent, reason, initiatedBy, key: `${String(bookingId)}:cancel`, now });
+    } catch (err) {
+        winston_logger.error(`refund for cancelled booking ${String(bookingId)} failed: ${(err as Error).message}`);
+        return null;
+    } finally {
+        await syncEarningSafely(bookingId);
+    }
+};
+
+/** Doctor declines or cancels: free the slot and refund the patient in full. */
+export const releaseSlotForCancellation = async (bookingId: unknown, by: 'doctor' | 'system', now = new Date(), actorId?: string) => {
     const res = await Booking.updateOne(
         { _id: bookingId },
         { $set: { cancelledAt: now, cancelledBy: by }, $unset: { slotKey: 1, holdExpiresAt: 1 } }
     );
-    // A paid booking the doctor cancels earns nothing.
-    await syncEarningSafely(bookingId);
+    const booking = await Booking.findById(bookingId, { isPaid: 1 }).lean();
+    if (booking?.isPaid) await refundForCancellation(bookingId, 100, 'doctor_cancelled', { role: by, id: actorId ?? null }, now);
+    else await syncEarningSafely(bookingId);
     return res;
 };

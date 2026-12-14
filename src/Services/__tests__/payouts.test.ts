@@ -51,7 +51,7 @@ process.env.PAYOUT_ENCRYPTION_KEY = KEY;
 
 const H = 3_600_000;
 const DAY = 24 * H;
-// Monday 4 Jan 2027. Payout day is the 20th; hold is 48 h; commission 30%.
+// Monday 4 Jan 2027. Payout day is the 22nd; hold is 48 h; commission 30%.
 const NOW = new Date('2027-01-04T06:00:00.000Z');
 const ALL_DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
@@ -104,18 +104,20 @@ const earningOf = (bookingId: unknown) => Earning.findOne({ booking: bookingId, 
 // ─────────────────────────────────────────────────────────────────────────────
 describe('money maths and dates', () => {
     it('keeps 30% and gives the doctor 70%, in whole cents', () => {
-        expect(splitFee(4000)).toEqual({ grossCents: 4000, commissionRate: 0.3, commissionCents: 1200, amountCents: 2800 });
+        expect(splitFee(4000)).toEqual({ grossCents: 4000, processorFeeCents: 0, commissionRate: 0.3, commissionCents: 1200, amountCents: 2800 });
+        // The processor's fee comes off first: ($40 − $1.46) × 70%.
+        expect(splitFee(4000, 0.3, 146)).toEqual({ grossCents: 4000, processorFeeCents: 146, commissionRate: 0.3, commissionCents: 1156, amountCents: 2698 });
         // $33.33: commission rounds to the nearest cent and the two parts always add up.
         const odd = splitFee(3333);
         expect(odd.commissionCents).toBe(1000);
         expect(odd.commissionCents + odd.amountCents).toBe(3333);
     });
 
-    it('pays on the 20th: this month before the day, next month on or after it', () => {
-        expect(cutoffOf('2027-01').toISOString()).toBe('2027-01-20T00:00:00.000Z');
-        expect(nextPayoutDate(new Date('2027-01-04T00:00:00Z')).toISOString()).toBe('2027-01-20T00:00:00.000Z');
-        expect(nextPayoutDate(new Date('2027-01-20T00:00:00Z')).toISOString()).toBe('2027-02-20T00:00:00.000Z');
-        expect(nextPayoutDate(new Date('2027-12-25T00:00:00Z')).toISOString()).toBe('2028-01-20T00:00:00.000Z');
+    it('pays on the 22nd: this month before the day, next month on or after it', () => {
+        expect(cutoffOf('2027-01').toISOString()).toBe('2027-01-22T00:00:00.000Z');
+        expect(nextPayoutDate(new Date('2027-01-04T00:00:00Z')).toISOString()).toBe('2027-01-22T00:00:00.000Z');
+        expect(nextPayoutDate(new Date('2027-01-22T00:00:00Z')).toISOString()).toBe('2027-02-22T00:00:00.000Z');
+        expect(nextPayoutDate(new Date('2027-12-25T00:00:00Z')).toISOString()).toBe('2028-01-22T00:00:00.000Z');
     });
 });
 
@@ -196,24 +198,24 @@ describe('earnings ledger', () => {
 });
 
 describe('monthly payout cycle', () => {
-    const ON_THE_20TH = new Date('2027-01-20T00:07:00.000Z');
+    const ON_THE_22ND = new Date('2027-01-22T00:07:00.000Z');
 
     it('does nothing before the payout day', async () => {
         const [doctor, patient] = await Promise.all([createDoctor(), createPatient()]);
         await paidBooking(doctor, patient, '2027-01-10T09:00:00.000Z');
-        const r = await runPayoutCycle(new Date('2027-01-19T23:59:00.000Z'));
+        const r = await runPayoutCycle(new Date('2027-01-21T23:59:00.000Z'));
         expect(r.ran).toBe(false);
         expect(await Payout.countDocuments()).toBe(0);
     });
 
-    it('on the 20th puts every ready earning on one statement per doctor; later ones wait', async () => {
+    it('on the 22nd puts every ready earning on one statement per doctor; later ones wait', async () => {
         const [a, b, patient] = await Promise.all([createDoctor(), createDoctor(), createPatient()]);
         await paidBooking(a, patient, '2027-01-08T09:00:00.000Z');
         await paidBooking(a, patient, '2027-01-12T09:00:00.000Z');
-        const late = await paidBooking(a, patient, '2027-01-19T09:00:00.000Z'); // ready 21 Jan: next month
+        const late = await paidBooking(a, patient, '2027-01-21T09:00:00.000Z'); // ready 23 Jan: next month
         await paidBooking(b, patient, '2027-01-15T09:00:00.000Z');
 
-        const r = await runPayoutCycle(ON_THE_20TH);
+        const r = await runPayoutCycle(ON_THE_22ND);
         expect(r).toMatchObject({ ran: true, period: '2027-01', statementCount: 2, totalCents: 2800 * 3 });
 
         const pa = await Payout.findOne({ doctor: a._id }).lean();
@@ -225,19 +227,19 @@ describe('monthly payout cycle', () => {
     it('runs once per month even if triggered repeatedly or at the same moment', async () => {
         const [doctor, patient] = await Promise.all([createDoctor(), createPatient()]);
         await paidBooking(doctor, patient, '2027-01-08T09:00:00.000Z');
-        await Promise.all([runPayoutCycle(ON_THE_20TH), runPayoutCycle(ON_THE_20TH), runPayoutCycle(ON_THE_20TH)]);
-        const again = await runPayoutCycle(new Date('2027-01-20T05:07:00.000Z'));
+        await Promise.all([runPayoutCycle(ON_THE_22ND), runPayoutCycle(ON_THE_22ND), runPayoutCycle(ON_THE_22ND)]);
+        const again = await runPayoutCycle(new Date('2027-01-22T05:07:00.000Z'));
         expect(again.ran).toBe(false);
         expect(await Payout.countDocuments()).toBe(1);
         expect((await Payout.findOne().lean())!.amountCents).toBe(2800);
         expect(await PayoutCycle.countDocuments({ period: '2027-01' })).toBe(1);
     });
 
-    it('catches up if the server was asleep on the 20th', async () => {
+    it('catches up if the server was asleep on the 22nd', async () => {
         const [doctor, patient] = await Promise.all([createDoctor(), createPatient()]);
         await paidBooking(doctor, patient, '2027-01-08T09:00:00.000Z');
         // Consultations after the cutoff stay for next month, even when running late.
-        const afterCutoff = await paidBooking(doctor, patient, '2027-01-21T09:00:00.000Z');
+        const afterCutoff = await paidBooking(doctor, patient, '2027-01-23T09:00:00.000Z');
         const r = await runPayoutCycle(new Date('2027-01-26T10:00:00.000Z'));
         expect(r.ran).toBe(true);
         expect((await Payout.findOne().lean())!.amountCents).toBe(2800);
@@ -247,9 +249,9 @@ describe('monthly payout cycle', () => {
     it('next month picks up what was left', async () => {
         const [doctor, patient] = await Promise.all([createDoctor(), createPatient()]);
         await paidBooking(doctor, patient, '2027-01-08T09:00:00.000Z');
-        await paidBooking(doctor, patient, '2027-01-19T09:00:00.000Z');
-        await runPayoutCycle(ON_THE_20TH);
-        await runPayoutCycle(new Date('2027-02-20T00:07:00.000Z'));
+        await paidBooking(doctor, patient, '2027-01-21T09:00:00.000Z');
+        await runPayoutCycle(ON_THE_22ND);
+        await runPayoutCycle(new Date('2027-02-22T00:07:00.000Z'));
         const periods = (await Payout.find().sort({ period: 1 }).lean()).map((p) => [p.period, p.amountCents]);
         expect(periods).toEqual([
             ['2027-01', 2800],
@@ -260,9 +262,9 @@ describe('monthly payout cycle', () => {
     it('marking a statement paid closes it and its earnings, once', async () => {
         const [doctor, patient, admin] = await Promise.all([createDoctor(), createPatient(), createPatient()]);
         const b = await paidBooking(doctor, patient, '2027-01-08T09:00:00.000Z');
-        await runPayoutCycle(ON_THE_20TH);
+        await runPayoutCycle(ON_THE_22ND);
         const p = (await Payout.findOne().lean())!;
-        const paid = await markPayoutPaid({ payoutId: String(p._id), adminId: String(admin._id), reference: '  TRF-123  ', now: ON_THE_20TH });
+        const paid = await markPayoutPaid({ payoutId: String(p._id), adminId: String(admin._id), reference: '  TRF-123  ', now: ON_THE_22ND });
         expect(paid).toMatchObject({ status: 'paid', reference: 'TRF-123' });
         expect((await earningOf(b._id))!.status).toBe('paid');
 
@@ -276,7 +278,7 @@ describe('monthly payout cycle', () => {
     it('a cancellation after payout is deducted once from the next statement', async () => {
         const [doctor, patient, admin] = await Promise.all([createDoctor(), createPatient(), createPatient()]);
         const b = await paidBooking(doctor, patient, '2027-01-08T09:00:00.000Z');
-        await runPayoutCycle(ON_THE_20TH);
+        await runPayoutCycle(ON_THE_22ND);
         const p = (await Payout.findOne().lean())!;
         await markPayoutPaid({ payoutId: String(p._id), adminId: String(admin._id), reference: 'TRF-1' });
 
@@ -289,12 +291,12 @@ describe('monthly payout cycle', () => {
 
         // February: one new $28 consultation minus the $28 deduction = nothing to pay, so no statement; carried over.
         await paidBooking(doctor, patient, '2027-02-05T09:00:00.000Z', { now: new Date('2027-02-01T00:00:00Z') });
-        await runPayoutCycle(new Date('2027-02-20T00:07:00.000Z'));
+        await runPayoutCycle(new Date('2027-02-22T00:07:00.000Z'));
         expect(await Payout.countDocuments({ period: '2027-02' })).toBe(0);
 
         // March: a $40 consultation brings the balance back above zero.
         await paidBooking(doctor, patient, '2027-03-05T09:00:00.000Z', { now: new Date('2027-03-01T00:00:00Z') });
-        await runPayoutCycle(new Date('2027-03-20T00:07:00.000Z'));
+        await runPayoutCycle(new Date('2027-03-22T00:07:00.000Z'));
         expect((await Payout.findOne({ period: '2027-03' }).lean())!.amountCents).toBe(2800);
     });
 });
@@ -303,7 +305,7 @@ describe('dashboards', () => {
     it('doctor summary splits earnings into next payout, later, on a statement and paid', async () => {
         const [doctor, patient, admin] = await Promise.all([createDoctor(), createPatient(), createPatient()]);
         await paidBooking(doctor, patient, '2027-01-08T09:00:00.000Z');
-        await runPayoutCycle(new Date('2027-01-20T00:07:00.000Z'));
+        await runPayoutCycle(new Date('2027-01-22T00:07:00.000Z'));
         const p = (await Payout.findOne().lean())!;
         await markPayoutPaid({ payoutId: String(p._id), adminId: String(admin._id), reference: 'TRF-1' });
 
@@ -323,7 +325,7 @@ describe('dashboards', () => {
             lifetimeCommissionCents: 4800,
             consultations: 4,
         });
-        expect(s.nextPayoutDate.toISOString()).toBe('2027-02-20T00:00:00.000Z');
+        expect(s.nextPayoutDate.toISOString()).toBe('2027-02-22T00:00:00.000Z');
         expect(s.lastPayout?.amountCents).toBe(2800);
     });
 
@@ -332,8 +334,8 @@ describe('dashboards', () => {
         await paidBooking(doctor, patient, '2027-01-08T09:00:00.000Z');
         const cancelled = await paidBooking(doctor, patient, '2027-01-09T09:00:00.000Z');
         await cancelBookingByPatient({ bookingId: String(cancelled._id), userId: String(patient._id), now: NOW });
-        await runPayoutCycle(new Date('2027-01-20T00:07:00.000Z'));
-        const s = await adminPayoutSummary(new Date('2027-01-20T01:00:00Z'));
+        await runPayoutCycle(new Date('2027-01-22T00:07:00.000Z'));
+        const s = await adminPayoutSummary(new Date('2027-01-22T01:00:00Z'));
         expect(s).toMatchObject({ grossCents: 4000, commissionCents: 1200, owedOnStatementCents: 2800, dueCount: 1, dueCents: 2800, paidCents: 0 });
     });
 });
@@ -386,7 +388,7 @@ describe('payout account', () => {
         const [doctor, patient] = await Promise.all([createDoctor({ name: '=HYPERLINK("http://evil")' }), createPatient()]);
         await saveMyPayoutAccount(String(doctor._id), input);
         await paidBooking(doctor, patient, '2027-01-08T09:00:00.000Z');
-        await runPayoutCycle(new Date('2027-01-20T00:07:00.000Z'));
+        await runPayoutCycle(new Date('2027-01-22T00:07:00.000Z'));
         const csv = await adminPayoutsCsv('2027-01');
         expect(csv).toContain('"••••6789"');
         expect(csv).not.toContain('0123456789');

@@ -1,3 +1,4 @@
+import { toPatientBooking, toPublicDoctors } from 'Services/pricingService';
 import { log, winston_logger } from "@utils/logger"
 import _ from "lodash"
 import { UserSchemaInterface, DoctorSchemaInterface } from "types"
@@ -145,7 +146,10 @@ export const getUserProfileService = async (id: string) => {
         });
 
         if (!user) throw new Error('user not found')
-        return { data: user, message: 'successful' }
+        // Patients see what they paid, never the fee or the doctor's own price.
+        const data = user.toObject() as any
+        data.appointments = (data.appointments ?? []).map(toPatientBooking)
+        return { data, message: 'successful' }
     }
     catch (error: any) {
         winston_logger.error(error.message, error.stack)
@@ -161,7 +165,7 @@ export const getMyAppointmentsService = async (id: string): Promise<Partial<GetD
 
         const doctors = await Doctors.find({ _id: { $in: doctorIds } }).select(['-password', '-__v', '-refreshedToken']);
 
-        return { data: doctors, message: 'successful' }
+        return { data: await toPublicDoctors(doctors), message: 'successful' }
     }
     catch (error: any) {
         winston_logger.error(error.message, error.stack)

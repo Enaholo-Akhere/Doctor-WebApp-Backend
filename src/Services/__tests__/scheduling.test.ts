@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import mongoose from 'mongoose';
+import { REFUNDS } from 'config/refunds';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 
 import Booking from 'models/BookingSchema';
@@ -65,7 +66,7 @@ const createPatient = () =>
     });
 
 const hold = (doctor: { _id: unknown }, user: { _id: unknown }, start: string, now = NOW) =>
-    holdSlot({ doctorId: String(doctor._id), userId: String(user._id), start, now });
+    holdSlot({ doctorId: String(doctor._id), userId: String(user._id), start, now, policyVersion: REFUNDS.policyVersion });
 
 /** Hold + pay, as the webhook would. */
 const book = async (doctor: { _id: unknown }, user: { _id: unknown }, start: string, now = NOW) => {
@@ -197,7 +198,7 @@ describe('holding a slot', () => {
         await expectSchedulingError(hold(doctor, p, '2027-01-04T08:10:00.000Z'), /not available/i, 409); // off-grid
         await expectSchedulingError(hold(doctor, p, '2027-01-04T14:00:00.000Z'), /not available/i, 409); // outside hours
         await expectSchedulingError(hold(doctor, p, '2027-01-04T07:00:00.000Z'), /notice/i); // too soon
-        await expectSchedulingError(holdSlot({ doctorId: String(doctor._id), userId: String(p._id), start: undefined, now: NOW }), /choose/i);
+        await expectSchedulingError(holdSlot({ doctorId: String(doctor._id), userId: String(p._id), start: undefined, now: NOW, policyVersion: REFUNDS.policyVersion }), /choose/i);
     });
 
     it('gives a slot to exactly one of two simultaneous patients', async () => {
@@ -321,7 +322,7 @@ describe('rescheduling and cancelling', () => {
         await book(doctor, b, FAR); // old time is free again
     });
 
-    it('refuses changes inside 24 hours, and after the reschedule limit', async () => {
+    it('refuses moves inside 24 hours (cancelling is still allowed until the start), and after the reschedule limit', async () => {
         const doctor = await createDoctor();
         const p = await createPatient();
         const soon = await book(doctor, p, '2027-01-04T10:00:00.000Z');
@@ -329,7 +330,14 @@ describe('rescheduling and cancelling', () => {
             rescheduleBooking({ bookingId: String(soon._id), userId: String(p._id), start: FAR, now: NOW }),
             /24 hours/
         );
-        await expectSchedulingError(cancelBookingByPatient({ bookingId: String(soon._id), userId: String(p._id), now: NOW }), /24 hours/);
+        // After it has started it can't be cancelled at all.
+        await expectSchedulingError(
+            cancelBookingByPatient({ bookingId: String(soon._id), userId: String(p._id), now: new Date('2027-01-04T10:05:00.000Z') }),
+            /already started/
+        );
+        const late = await cancelBookingByPatient({ bookingId: String(soon._id), userId: String(p._id), now: NOW });
+        expect(late.quote.percent).toBe(50);
+        expect(late.booking.status).toBe('cancelled');
 
         const far = await book(doctor, p, '2027-01-10T08:00:00.000Z');
         const id = String(far._id);

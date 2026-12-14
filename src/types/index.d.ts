@@ -81,6 +81,8 @@ export interface DoctorSchemaInterface {
     gender: "male" | "female" | "other";
     photo?: { imageUrl: string | undefined, publicId: string | undefined };
     ticketPrice: number;
+    policyAcknowledgedVersion?: string;
+    policyAcknowledgedAt?: Date;
     role: string;
     specialization: string;
     qualifications: qualifications[];
@@ -118,6 +120,29 @@ export interface paymentDetailInterface {
     ipAddress: string;
     amountPaid: number
 }
+export interface BookingPricing {
+    doctorPriceCents?: number;
+    feeRate?: number;
+    feeCents?: number;
+    patientPriceCents?: number;
+    policyVersion?: string;
+    policyAcceptedAt?: Date;
+}
+export interface BookingPaymentFacts {
+    paymentIntentId?: string;
+    transactionId?: string;
+    processorFeeCents?: number;
+    processorFeeSource?: 'actual' | 'estimate';
+}
+export interface BookingRefundSummary {
+    status?: 'pending' | 'processing' | 'succeeded' | 'failed' | 'cancelled';
+    percent?: number;
+    amount?: number;
+    currency?: string;
+    usdCents?: number;
+    reason?: string;
+    updatedAt?: Date;
+}
 export interface BookSchemaInterface {
     doctor: mongoose.ObjectId;
     user: mongoose.ObjectId;
@@ -135,6 +160,9 @@ export interface BookSchemaInterface {
     cancelReason?: string;
     confirmedAt?: Date;
     reminders?: { dayBeforeAt?: Date; hourBeforeAt?: Date };
+    pricing?: BookingPricing;
+    payment?: BookingPaymentFacts;
+    refund?: BookingRefundSummary;
     status: string;
     isPaid: boolean;
     createdAt: Date;

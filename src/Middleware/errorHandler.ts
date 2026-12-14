@@ -7,8 +7,10 @@ export const errorHandler = (
     res: Response,
     next: NextFunction
 ) => {
-    res.header("Access-Control-Allow-Origin", "http://localhost:5173");
-    res.header("Access-Control-Allow-Credentials", "true");
+    // CORS headers come from the cors() middleware, which allows the real
+    // client origins. (This used to overwrite them with localhost:5173, so the
+    // browser hid every error message from the deployed site.)
+    if (res.headersSent) return next(err);
     // MongoDB Atlas connection error
     if (
         err.name === "MongoServerSelectionError" ||
@@ -18,6 +20,7 @@ export const errorHandler = (
             success: false,
             message: "Service temporarily unavailable. Please try again later.",
         });
+        return;
     }
 
     res.status(err.statusCode || 500).json({

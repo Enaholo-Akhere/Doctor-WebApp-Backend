@@ -1,8 +1,12 @@
 import { NextFunction, Request, Response } from 'express';
 import { handleError } from '@utils/handledError';
 import {
+    doctorEarningsCsv,
+    doctorEarningsForRange,
     doctorEarningsList,
     doctorEarningsSummary,
+    EARNINGS_RANGES,
+    EarningsRange,
     doctorPayouts,
     markPayoutPaid,
     PayoutError,
@@ -14,6 +18,7 @@ import { adminGetPayout, adminListPayouts, adminPayoutsCsv, adminPayoutSummary }
 import { notifyPayoutAccountChanged, notifyPayoutSent, notifyStatementReady } from 'Services/payoutNotifications';
 import Payout from 'models/PayoutSchema';
 import Doctor from 'models/DoctorSchema';
+import { REFUNDS } from 'config/refunds';
 
 const fail = (err: unknown, res: Response, next: NextFunction) => {
     if (err instanceof PayoutError) {
@@ -37,6 +42,35 @@ const wrap =
 const me = (res: Response) => String(res.locals.auth.id);
 
 // ── Doctor ────────────────────────────────────────────────────────────
+
+/** GET /doctors/me/earnings/range?range=this_month|last_month|3m|6m|12m|all */
+export const myEarningsRange = wrap(async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const range = (EARNINGS_RANGES as string[]).includes(String(req.query.range)) ? (req.query.range as EarningsRange) : 'this_month';
+    return doctorEarningsForRange(me(res), range);
+});
+
+/** GET /doctors/me/earnings/export.csv?range= : the doctor's earnings for a period, as a spreadsheet. */
+export const myEarningsCsv = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const range = (EARNINGS_RANGES as string[]).includes(String(req.query.range)) ? (req.query.range as EarningsRange) : 'this_month';
+        const csv = await doctorEarningsCsv(me(res), range);
+        res.set('Cache-Control', 'no-store');
+        res.set('Content-Type', 'text/csv; charset=utf-8');
+        res.set('Content-Disposition', `attachment; filename="careconnect-earnings-${range}.csv"`);
+        res.status(200).send(csv);
+    } catch (err) {
+        fail(err, res, next);
+    }
+};
+
+/** PUT /doctors/me/policy-ack { version }: the doctor has read the current cancellation and payout policy. */
+export const acknowledgePolicy = wrap(async (req, res) => {
+    const version = String(req.body?.version ?? '');
+    if (version !== REFUNDS.policyVersion) throw new PayoutError('Please read the latest version of the policy', 409);
+    await Doctor.updateOne({ _id: me(res) }, { $set: { policyAcknowledgedVersion: version, policyAcknowledgedAt: new Date() } });
+    return { version };
+});
 
 /** GET /doctors/me/earnings/summary */
 export const myEarningsSummary = wrap(async (_req, res) => {

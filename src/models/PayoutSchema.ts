@@ -13,6 +13,7 @@ export interface PayoutDoc {
     cutoff: Date;
     amountCents: number;
     grossCents: number;
+    processorFeeCents: number;
     commissionCents: number;
     earningCount: number;
     status: 'due' | 'paid';
@@ -32,6 +33,7 @@ const PayoutSchema = new mongoose.Schema<PayoutDoc>(
         cutoff: { type: Date, required: true },
         amountCents: { type: Number, required: true, default: 0 },
         grossCents: { type: Number, required: true, default: 0 },
+        processorFeeCents: { type: Number, required: true, default: 0 },
         commissionCents: { type: Number, required: true, default: 0 },
         earningCount: { type: Number, required: true, default: 0 },
         status: { type: String, enum: ['due', 'paid'], default: 'due', required: true },

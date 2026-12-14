@@ -4,10 +4,12 @@ import axios from "axios";
 import Booking from 'models/BookingSchema';
 import { detectPaymentProvider } from "@utils/paymentProvider";
 import { confirmPaidBooking, holdSlot, releaseHold, SchedulingError } from "Services/schedulingService";
+import { flutterwavePaymentFacts } from "Services/paymentFacts";
+import { patientPaidUsdCents } from "Services/pricingService";
 
 
 
-export const initialBookingService = async ({ amount, userId, ip, doctorId, start, patientTimezone }: { ip: string, doctorId: string, userId: string, amount: string, name: string, email: string, start?: string, patientTimezone?: string }) => {
+export const initialBookingService = async ({ userId, ip, doctorId, start, patientTimezone, policyVersion }: { ip: string, doctorId: string, userId: string, amount?: string, name?: string, email?: string, start?: string, patientTimezone?: string, policyVersion?: string }) => {
     const secK = process.env.FLUTTER_SECRET_KEY;
     const DEV_CLIENT_URL = process.env.DEV_CLIENT_URL
     const PROD_CLIENT_URL = process.env.PROD_CLIENT_URL
@@ -20,13 +22,15 @@ export const initialBookingService = async ({ amount, userId, ip, doctorId, star
         const { currency, exchangeRate } = await detectPaymentProvider(ip);
 
         // Reserve the time first (also checks the doctor is verified and bookable).
-        const { booking, doctor, user } = await holdSlot({ doctorId, userId, start, patientTimezone });
+        const { booking, doctor, user } = await holdSlot({ doctorId, userId, start, patientTimezone, policyVersion });
         holdId = booking._id;
 
-        const price = exchangeRate * Number(doctor?.ticketPrice);
+        // The final price (doctor's price + cancellation fee), worked out on the server only.
+        const priceUsd = (booking.pricing?.patientPriceCents ?? 0) / 100;
+        const price = Math.round(exchangeRate * priceUsd * 100) / 100;
 
         const paymentDetail = {
-            baseAmount: Number(doctor?.ticketPrice),
+            baseAmount: priceUsd,
             baseCurrency: 'USD',
             customerCurrency: currency,
             exchangeRate,
@@ -51,7 +55,6 @@ export const initialBookingService = async ({ amount, userId, ip, doctorId, star
                 meta: {
                     doctorId: doctor?.toObject()._id.toString(),
                     userId: user?.toObject()._id.toString(),
-                    ticketPrice: amount,
                     bookingId: String(booking._id),
                     appointmentStart: booking.appointmentStart?.toISOString(),
                 }
@@ -99,7 +102,8 @@ export const verifyBookingFlutterwaveService = async ({ transactionId, userId, d
             throw new Error('Payment amount does not match the booking');
         }
 
-        const { firstTime } = await confirmPaidBooking({ _id: booking._id });
+        const facts = flutterwavePaymentFacts(data, patientPaidUsdCents(booking));
+        const { firstTime } = await confirmPaidBooking({ _id: booking._id }, new Date(), facts);
         return { data, bookingId: String(booking._id), firstTime };
     }
     catch (error: any) {

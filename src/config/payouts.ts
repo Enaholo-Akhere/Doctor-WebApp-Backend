@@ -12,10 +12,13 @@ const num = (v: string | undefined, fallback: number) => {
 };
 
 export const PAYOUTS = {
-    /** Share of each consultation fee CareConnect keeps (0.30 = 30%). Processor fees come out of this. */
+    /**
+     * CareConnect's share (0.30 = 30%). It is taken after the payment
+     * processor's fee: doctor = (price − processor fee) × 70%.
+     */
     commissionRate: Math.min(Math.max(num(process.env.COMMISSION_RATE, 0.3), 0), 1),
     /** Day of the month statements are made and doctors are paid (1–28). */
-    payoutDay: Math.min(Math.max(Math.trunc(num(process.env.PAYOUT_DAY, 20)), 1), 28),
+    payoutDay: Math.min(Math.max(Math.trunc(num(process.env.PAYOUT_DAY, 22)), 1), 28),
     /**
      * Hours after a consultation ends before its earning can go into a payout,
      * leaving time for no-show or complaint reports.

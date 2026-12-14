@@ -98,7 +98,13 @@ export const notifyConfirmed = async (bookingId: unknown) => {
     await settle('booking confirmation', [
         sendPatientBookingEmail({ ...base, appointmentTime: when(z.patient) }, patientEvent ? buildIcs(patientEvent) : undefined),
         sendDoctorBookingEmail(
-            { ...base, bookedOn: formatAppointment(b.createdAt, z.doctor), appointmentTime: when(z.doctor) },
+            {
+                ...base,
+                // Doctors see their own price, not what the patient paid.
+                paymentDetail: base.paymentDetail ? { ...base.paymentDetail, baseAmount: Number(b.ticketPrice) || base.paymentDetail.baseAmount } : undefined,
+                bookedOn: formatAppointment(b.createdAt, z.doctor),
+                appointmentTime: when(z.doctor),
+            },
             doctorEvent ? buildIcs(doctorEvent) : undefined
         ),
         push(

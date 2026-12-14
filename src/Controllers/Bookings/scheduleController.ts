@@ -11,6 +11,36 @@ import {
 } from 'Services/schedulingService';
 import { calendarEvent, notifyCancelled, notifyRescheduled, populateBooking } from 'Services/appointmentNotifications';
 import { buildIcs, googleCalendarUrl } from '@utils/calendar';
+import { refundQuote } from 'Services/refundService';
+import { toPatientBooking } from 'Services/pricingService';
+import { publicPolicy, REFUNDS } from 'config/refunds';
+import { SCHEDULING } from 'config/scheduling';
+import { PAYOUTS } from 'config/payouts';
+
+/**
+ * GET /bookings/cancellation-policy (public): the policy's numbers, so the
+ * policy page, checkout and dashboards always say the same as the code does.
+ * The cancellation fee is not part of it.
+ */
+export const cancellationPolicyController = (_req: Request, res: Response) => {
+    res.set('Cache-Control', 'public, max-age=300');
+    res.status(200).json({
+        status: true,
+        data: {
+            ...publicPolicy(),
+            rescheduleCutoffHours: SCHEDULING.changeCutoffHours,
+            maxReschedules: SCHEDULING.maxReschedules,
+            refundDays: '5–10 business days',
+            doctors: {
+                payoutDay: PAYOUTS.payoutDay,
+                holdHours: PAYOUTS.holdHours,
+                doctorSharePercent: Math.round((1 - PAYOUTS.commissionRate) * 100),
+                commissionPercent: Math.round(PAYOUTS.commissionRate * 100),
+            },
+            updatedAt: REFUNDS.policyVersion,
+        },
+    });
+};
 
 const fail = (err: unknown, res: Response, next: NextFunction) => {
     if (err instanceof SchedulingError) {
@@ -51,7 +81,7 @@ export const rescheduleController = async (req: Request, res: Response, next: Ne
         res.status(200).json({
             status: true,
             message: firstSchedule ? 'Appointment scheduled' : 'Appointment moved',
-            data: booking,
+            data: toPatientBooking(booking),
         });
         void notifyRescheduled(booking._id, firstSchedule ? null : previousStart);
     } catch (err) {
@@ -65,8 +95,13 @@ export const cancelController = async (req: Request, res: Response, next: NextFu
         const { id: userId, role } = res.locals.auth;
         if (role !== 'patient') throw new SchedulingError('Only patients can cancel here', 403);
         const { reason } = (req.body ?? {}) as { reason?: string };
-        const { booking } = await cancelBookingByPatient({ bookingId: req.params.id, userId, reason });
-        res.status(200).json({ status: true, message: 'Appointment cancelled', data: booking });
+        const { booking, refund, quote } = await cancelBookingByPatient({ bookingId: req.params.id, userId, reason });
+        res.status(200).json({
+            status: true,
+            message: refund ? `Appointment cancelled. ${quote.percent}% of your payment is being refunded.` : 'Appointment cancelled',
+            data: toPatientBooking(booking),
+            refund: refund ? { status: refund.status, percent: refund.percent, amount: refund.amount, currency: refund.currency } : null,
+        });
         if (booking.isPaid) void notifyCancelled(booking._id, 'patient');
     } catch (err) {
         fail(err, res, next);
@@ -80,7 +115,9 @@ export const policyController = async (req: Request, res: Response, next: NextFu
         if (!mongoose.isValidObjectId(req.params.id)) throw new SchedulingError('Booking not found', 404);
         const booking = await Booking.findOne({ _id: req.params.id, user: userId });
         if (!booking) throw new SchedulingError('Booking not found', 404);
-        res.status(200).json({ status: true, data: changePolicy(booking) });
+        // What can still change, and exactly what cancelling now would refund.
+        res.set('Cache-Control', 'no-store');
+        res.status(200).json({ status: true, data: { ...changePolicy(booking), refund: refundQuote(booking) } });
     } catch (err) {
         fail(err, res, next);
     }

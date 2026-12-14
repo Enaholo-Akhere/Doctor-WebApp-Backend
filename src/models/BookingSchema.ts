@@ -57,6 +57,38 @@ const bookingSchema = new mongoose.Schema<BookSchemaInterface>(
       dayBeforeAt: { type: Date },
       hourBeforeAt: { type: Date },
     },
+    // ── Pricing and refunds ───────────────────────────────────────────────
+    /**
+     * How the price was made when checkout started (USD cents). Bookings made
+     * before pricing existed have none and use `ticketPrice`.
+     * patientPriceCents = doctorPriceCents + feeCents. Never sent to patients.
+     */
+    pricing: {
+      doctorPriceCents: { type: Number },
+      feeRate: { type: Number },
+      feeCents: { type: Number },
+      patientPriceCents: { type: Number },
+      policyVersion: { type: String },
+      policyAcceptedAt: { type: Date },
+    },
+    /** Facts from the payment processor, read when payment is confirmed. */
+    payment: {
+      paymentIntentId: { type: String },
+      transactionId: { type: String },
+      /** The processor's fee in USD cents. */
+      processorFeeCents: { type: Number },
+      processorFeeSource: { type: String, enum: ['actual', 'estimate'] },
+    },
+    /** Latest refund, for the patient's and doctor's screens (details in the Refund collection). */
+    refund: {
+      status: { type: String, enum: ['pending', 'processing', 'succeeded', 'failed', 'cancelled'] },
+      percent: { type: Number },
+      amount: { type: Number },
+      currency: { type: String },
+      usdCents: { type: Number },
+      reason: { type: String },
+      updatedAt: { type: Date },
+    },
   },
   { timestamps: true }
 );

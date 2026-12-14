@@ -5,11 +5,13 @@ import Doctor from 'models/DoctorSchema';
 import { PAYOUTS } from 'config/payouts';
 import { cutoffOf, nextPayoutDate, PayoutError, periodOf } from 'Services/earningsService';
 import { maskAccount } from 'Services/payoutAccountService';
+import { csvCell } from '@utils/csv';
 
 /** Platform-wide money picture for the admin Payouts page. */
 export const adminPayoutSummary = async (now = new Date()) => {
     const [row] = await Earning.aggregate<{
         gross: number;
+        processor: number;
         commission: number;
         owedPending: number;
         owedOnStatement: number;
@@ -20,6 +22,7 @@ export const adminPayoutSummary = async (now = new Date()) => {
             $group: {
                 _id: null,
                 gross: { $sum: '$grossCents' },
+                processor: { $sum: { $ifNull: ['$processorFeeCents', 0] } },
                 commission: { $sum: '$commissionCents' },
                 owedPending: { $sum: { $cond: [{ $eq: ['$status', 'pending'] }, '$amountCents', 0] } },
                 owedOnStatement: { $sum: { $cond: [{ $eq: ['$status', 'in_payout'] }, '$amountCents', 0] } },
@@ -42,6 +45,7 @@ export const adminPayoutSummary = async (now = new Date()) => {
         currentPeriod: periodOf(now),
         currentCutoff: cutoffOf(periodOf(now)),
         grossCents: row?.gross ?? 0,
+        processorFeeCents: row?.processor ?? 0,
         commissionCents: row?.commission ?? 0,
         owedPendingCents: row?.owedPending ?? 0,
         owedOnStatementCents: row?.owedOnStatement ?? 0,
@@ -91,13 +95,6 @@ export const adminGetPayout = async (id: string) => {
         account: maskAccount(doctor?.payoutAccount),
         earnings,
     };
-};
-
-const csvCell = (v: unknown) => {
-    const s = String(v ?? '');
-    // Neutralise spreadsheet formulas and quote everything.
-    const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
-    return `"${safe.replace(/"/g, '""')}"`;
 };
 
 /** One row per statement. Account numbers stay masked: reveal them one at a time when paying. */

@@ -6,6 +6,9 @@ import { winston_logger } from "@utils/logger";
 import Stripe from "stripe";
 import { confirmPaidBooking, SchedulingError } from "Services/schedulingService";
 import { notifyConfirmed } from "Services/appointmentNotifications";
+import { stripePaymentFacts } from "Services/paymentFacts";
+import { patientPaidUsdCents, toDoctorBooking, toPatientBooking } from "Services/pricingService";
+import { applyProviderRefundStatus } from "Services/refundService";
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, {
     apiVersion: '2026-04-22.dahlia',
@@ -25,8 +28,8 @@ export const bookingSessionController = async (req: Request, res: Response, next
         res.status(400).json({ status: 'failed', message: 'Only patients can book appointments' });
         return;
     }
-    const { start, timezone } = (req.body ?? {}) as { start?: string; timezone?: string };
-    const { message, error, url, sessionId } = await bookingSessionService({ doctorId, userId, ip, start, patientTimezone: timezone });
+    const { start, timezone, policyVersion } = (req.body ?? {}) as { start?: string; timezone?: string; policyVersion?: string };
+    const { message, error, url, sessionId } = await bookingSessionService({ doctorId, userId, ip, start, patientTimezone: timezone, policyVersion });
 
     if (error instanceof SchedulingError) {
         res.status(error.status).json({ status: 'failed', message: error.message });
@@ -66,7 +69,10 @@ export const stripeWebhook = async (req: Request, res: Response) => {
 
         if (session.payment_status === 'paid') {
             try {
-                const { booking, firstTime } = await confirmPaidBooking({ sessionId: session.id });
+                // Stripe's real fee and the payment id (for refunds), read before confirming.
+                const pending = await Booking.findOne({ sessionId: session.id }).lean();
+                const facts = pending ? await stripePaymentFacts(session, patientPaidUsdCents(pending as any)) : {};
+                const { booking, firstTime } = await confirmPaidBooking({ sessionId: session.id }, new Date(), facts);
                 if (!booking) {
                     winston_logger.error(`No booking found for session: ${session.id}`);
                     res.status(404).json({ message: 'Booking not found' });
@@ -83,6 +89,15 @@ export const stripeWebhook = async (req: Request, res: Response) => {
                 return;
             }
         }
+    }
+
+    // A refund we sent finished (or failed) after Stripe first answered "pending".
+    if (event.type === 'refund.updated' || event.type === 'refund.failed' || event.type === 'charge.refund.updated') {
+        const refund = event.data.object as any;
+        const status = refund.status === 'succeeded' ? 'succeeded' : refund.status === 'failed' || refund.status === 'canceled' ? 'failed' : 'processing';
+        await applyProviderRefundStatus(refund.id, status, refund.failure_reason ? `Stripe: ${refund.failure_reason}` : undefined).catch((e) =>
+            winston_logger.error(`refund webhook failed: ${e.message}`)
+        );
     }
 
     // Checkout abandoned: give the slot back straight away instead of waiting for the hold to lapse.
@@ -111,7 +126,15 @@ export const getBookingBySession = async (req: Request, res: Response, next: Nex
             return;
         }
 
-        res.status(200).json({ message: 'Booking fetched', booking });
+        // Only the patient who booked (or their doctor) may see it, and only as they should see it.
+        const { id: who, role } = res.locals.auth ?? {};
+        const isPatient = String((booking.user as any)?._id ?? booking.user) === String(who);
+        const isDoctor = role === 'doctor' && String((booking.doctor as any)?._id ?? booking.doctor) === String(who);
+        if (!isPatient && !isDoctor) {
+            res.status(404).json({ message: 'Booking not found' });
+            return;
+        }
+        res.status(200).json({ message: 'Booking fetched', booking: isPatient ? toPatientBooking(booking) : toDoctorBooking(booking) });
 
     } catch (error: any) {
         next(handleError(error));

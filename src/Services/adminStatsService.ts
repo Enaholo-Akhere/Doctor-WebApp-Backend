@@ -18,8 +18,17 @@ import { verificationSummary } from './verificationService';
 export const OVERVIEW_PERIODS = [7, 30, 90, 365] as const;
 const DAY = 86_400_000;
 
-/** A booking's fee in USD (ticketPrice is stored as a string). */
-const FEE_USD = { $convert: { input: '$ticketPrice', to: 'double', onError: 0, onNull: 0 } };
+/**
+ * What a booking took in USD: the final price the patient paid (doctor's price
+ * + cancellation fee), or the doctor's price for bookings made before pricing.
+ */
+const FEE_USD = {
+    $cond: [
+        { $gt: [{ $ifNull: ['$pricing.patientPriceCents', 0] }, 0] },
+        { $divide: ['$pricing.patientPriceCents', 100] },
+        { $convert: { input: '$ticketPrice', to: 'double', onError: 0, onNull: 0 } },
+    ],
+};
 
 const pct = (part: number, whole: number) => (whole ? Math.round((part / whole) * 1000) / 10 : null);
 const change = (current: number, previous: number) => ({ current, previous, changePct: pct(current - previous, previous) });
@@ -91,7 +100,7 @@ const needsAttention = async (now: Date) => {
         _id: String(b._id),
         doctor: b.doctor ? { _id: String(b.doctor._id), name: b.doctor.name } : null,
         patient: b.user?.name ?? 'Deleted account',
-        feeUsd: Number(b.ticketPrice) || 0,
+        feeUsd: b.pricing?.patientPriceCents ? b.pricing.patientPriceCents / 100 : Number(b.ticketPrice) || 0,
         createdAt: b.createdAt,
         updatedAt: b.updatedAt,
     });

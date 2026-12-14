@@ -7,6 +7,7 @@ import { DoctorSchemaInterface } from "types"
 import Booking from "models/BookingSchema"
 import escapeStringRegexp from "escape-string-regexp"
 import { isObjectIdString, uniqueDoctorSlug } from "@utils/doctorSlug"
+import { getCancellationFeeRate, toDoctorBooking, toPublicDoctor, toPublicDoctors } from 'Services/pricingService'
 
 /**
  * Fields never sent by the public, unauthenticated doctor endpoints. Email
@@ -45,7 +46,8 @@ export const getDoctorService = async (search?: string): Promise<Partial<GetDoct
             doctor = await Doctor.find({ isApproved: 'approved', deletedAt: null }).select(PUBLIC_DOCTOR_EXCLUDE);
         }
 
-        return { data: doctor, message: 'successful' };
+        // Patients only ever see the final price (doctor's price + cancellation fee).
+        return { data: await toPublicDoctors(doctor), message: 'successful' };
     }
     catch (error: any) {
         winston_logger.error(error.message, error.stack);
@@ -63,7 +65,7 @@ export const getDoctorByIdService = async (idOrSlug: string): Promise<Partial<Ge
 
         if (!doctor) throw new Error('doctor not found')
 
-        return { data: doctor, message: 'successful' }
+        return { data: toPublicDoctor(doctor, await getCancellationFeeRate()), message: 'successful' }
     }
     catch (error: any) {
         winston_logger.error(error.message, { stack: error.stack })
@@ -135,7 +137,9 @@ export const getDoctorProfileService = async (doctorId: string) => {
         }).populate({ path: 'reviews', options: { sort: { createdAt: -1 } } });
 
         if (!doctor) throw new Error('doctor not found')
-        return { data: doctor, message: 'successful' }
+        const data = doctor.toObject() as any
+        data.appointments = (data.appointments ?? []).map(toDoctorBooking)
+        return { data, message: 'successful' }
     }
     catch (error: any) {
         winston_logger.error(error.message, error.stack)
@@ -148,8 +152,9 @@ export const updateBookingStatusService = async (doctorId: string, bookingId: st
     try {
         if (!mongoose.isValidObjectId(bookingId)) throw new Error('booking not found')
 
+        // A cancelled appointment stays cancelled (and is refunded only once).
         const booking = await Booking.findOneAndUpdate(
-            { _id: bookingId, doctor: doctorId },
+            { _id: bookingId, doctor: doctorId, status: { $ne: 'cancelled' } },
             { status },
             { new: true, runValidators: true }
         ).populate([
@@ -157,9 +162,16 @@ export const updateBookingStatusService = async (doctorId: string, bookingId: st
             { path: 'user', select: 'name email photo phone gender bloodType genotype dateOfBirth heightCm weightKg allergies chronicConditions medications' },
         ])
 
-        if (!booking) throw new Error('booking not found')
-        if (status === 'cancelled') await releaseSlotForCancellation(booking._id, 'doctor')
-        return { data: booking, message: status === 'approved' ? 'Appointment confirmed' : 'Appointment declined' }
+        if (!booking) {
+            const cancelled = await Booking.exists({ _id: bookingId, doctor: doctorId, status: 'cancelled' })
+            throw new Error(cancelled ? 'This appointment is already cancelled' : 'booking not found')
+        }
+        if (status === 'cancelled') await releaseSlotForCancellation(booking._id, 'doctor', new Date(), doctorId)
+        const fresh = status === 'cancelled' ? await Booking.findById(booking._id).populate([
+            { path: 'doctor', select: 'name photo specialization averageRating status timeSlots timezone slotDuration' },
+            { path: 'user', select: 'name email photo phone gender bloodType genotype dateOfBirth heightCm weightKg allergies chronicConditions medications' },
+        ]) : booking
+        return { data: toDoctorBooking(fresh ?? booking), message: status === 'approved' ? 'Appointment confirmed' : 'Appointment declined. The patient is refunded in full.' }
     }
     catch (error: any) {
         winston_logger.error(error.message, error.stack)

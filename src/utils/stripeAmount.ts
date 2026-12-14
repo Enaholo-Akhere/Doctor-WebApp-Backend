@@ -23,3 +23,11 @@ export const toStripeUnitAmount = (amount: number, currency: string) => {
 };
 
 export const fitsStripeLimit = (unitAmount: number) => unitAmount > 0 && unitAmount <= MAX_UNIT_AMOUNT;
+
+/** How many of Stripe's units make one major unit (1 for JPY, 1000 for KWD, else 100). */
+export const unitsPerMajor = (currency: string) => {
+    const code = currency.toUpperCase();
+    if (ZERO_DECIMAL.has(code)) return 1;
+    if (THREE_DECIMAL.has(code)) return 1000;
+    return 100;
+};

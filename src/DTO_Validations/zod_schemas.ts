@@ -256,3 +256,34 @@ export const markPayoutPaidSchema = z.object({
         reference: z.string().trim().min(3, 'Enter the transfer reference').max(120),
     }),
 });
+
+
+export const adminRefundBookingSchema = z.object({
+    params: z.object({ id: objectId }),
+    body: z.object({
+        percent: z.coerce.number({ invalid_type_error: 'Choose how much to refund' }).gt(0, 'Choose how much to refund').max(100, 'You can refund at most 100%'),
+        note: z.string().trim().min(3, 'Add a reason for the refund').max(300),
+    }),
+});
+
+export const cancelRefundSchema = z.object({
+    params: z.object({ id: objectId }),
+    body: z.object({ note: z.string().trim().min(3, 'Add a note explaining why').max(300), settled: z.boolean().optional() }),
+});
+
+export const fundEntrySchema = z.object({
+    body: z.object({
+        type: z.enum(['manual', 'transfer']),
+        amountUsd: z.coerce.number({ invalid_type_error: 'Enter an amount' }).refine((v) => v !== 0 && Math.abs(v) <= 1_000_000, 'Enter an amount'),
+        note: z.string().trim().min(3, 'Add a note explaining this entry').max(300),
+    }),
+});
+
+export const pricingSchema = z.object({
+    body: z.object({
+        cancellationFeePercent: z.coerce
+            .number({ invalid_type_error: 'Enter a percentage' })
+            .min(0, 'The fee can’t be negative')
+            .max(30, 'The fee can be at most 30%'),
+    }),
+});

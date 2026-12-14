@@ -4,9 +4,12 @@ import { confirmPaidBooking } from 'Services/schedulingService';
 import { notifyConfirmed } from 'Services/appointmentNotifications';
 import { handleError } from '@utils/handledError';
 import { winston_logger } from '@utils/logger';
+import Booking from 'models/BookingSchema';
+import { flutterwavePaymentFacts } from 'Services/paymentFacts';
+import { patientPaidUsdCents } from 'Services/pricingService';
 
 export const flutterInitialPayment = async (req: Request, res: Response, next: NextFunction) => {
-    const { amount, email, name, start, timezone } = req.body;
+    const { start, timezone, policyVersion } = req.body ?? {};
     const { doctorId } = req.params;
     const { id: userId } = res.locals.auth;
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() ||
@@ -14,7 +17,7 @@ export const flutterInitialPayment = async (req: Request, res: Response, next: N
         req.ip ||
         "";
 
-    const { message, error, data } = await initialBookingService({ amount, email, name, userId, doctorId, ip, start, patientTimezone: timezone });
+    const { message, error, data } = await initialBookingService({ userId, doctorId, ip, start, patientTimezone: timezone, policyVersion });
 
     if (error instanceof SchedulingError) {
         res.status(error.status).json({ status: 'failed', message: error.message });
@@ -78,7 +81,9 @@ export const flutterwaveWebhook = async (req: Request, res: Response) => {
         const txRef = payload?.data?.tx_ref ?? payload?.txRef ?? payload?.tx_ref;
 
         if (status === 'successful' && txRef) {
-            const { booking, firstTime } = await confirmPaidBooking({ sessionId: txRef });
+            const pending = await Booking.findOne({ sessionId: txRef }).lean();
+            const facts = pending && payload?.data ? flutterwavePaymentFacts(payload.data, patientPaidUsdCents(pending as any)) : {};
+            const { booking, firstTime } = await confirmPaidBooking({ sessionId: txRef }, new Date(), facts);
             if (!booking) throw new Error('booking not found');
             if (firstTime) void notifyConfirmed(booking._id);
         }
