@@ -1,7 +1,8 @@
 import express from 'express';
 import { sanitizedUser } from 'Middleware/sanitized';
+import { restrict } from 'Middleware/auth';
 import { bookingSessionController, getBookingBySession } from 'Controllers/Bookings/StripeBookingController';
-import { availabilityController, calendarController, cancelController, cancellationPolicyController, policyController, rescheduleController } from 'Controllers/Bookings/scheduleController';
+import { availabilityController, calendarController, cancelController, cancellationPolicyController, doctorPolicyController, policyController, rescheduleController } from 'Controllers/Bookings/scheduleController';
 import { flutterInitialPayment, flutterwaveWebhook, verifyFlutterwavePayment } from 'Controllers/Bookings/flutterwaveBookingController';
 
 const router = express.Router();
@@ -14,6 +15,7 @@ router.get('/session/:sessionId', sanitizedUser, getBookingBySession);
 
 // Scheduling
 router.get('/cancellation-policy', cancellationPolicyController);
+router.get('/cancellation-policy/doctors', sanitizedUser, restrict(['doctor', 'admin']), doctorPolicyController);
 router.get('/availability/:doctorId', availabilityController);
 router.get('/:id/policy', sanitizedUser, policyController);
 router.get('/:id/calendar', sanitizedUser, calendarController);

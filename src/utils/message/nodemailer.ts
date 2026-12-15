@@ -104,13 +104,14 @@ const sendWithCalendar = async (options: mailOptions & { attachments?: unknown[]
 };
 
 /** Reminder / reschedule / cancellation emails (see appointmentNotifications). */
-const sendAppointmentEmail = async ({ to, subject, html, ics }: { to: string; subject: string; html: string; ics?: string }) => {
+const sendAppointmentEmail = async ({ to, subject, html, ics, replyTo }: { to: string; subject: string; html: string; ics?: string; replyTo?: string }) => {
     try {
         const sent = await sendWithCalendar({
             from: `CareConnect <${process.env.AUTH_EMAIL}>`,
             to,
             subject,
             html,
+            ...(replyTo ? { replyTo } : {}),
             attachments: icsAttachment(ics),
         } as any);
         if (!sent?.messageId?.length) throw new Error('message not sent');

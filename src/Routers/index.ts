@@ -11,6 +11,8 @@ import adminRoutes from './admin';
 import adminPayoutRoutes from './adminPayouts';
 import adminRefundRoutes from './adminRefunds';
 import fileRoutes from './files';
+import contactRoutes from './contact';
+import adminContactRoutes from './adminContact';
 
 import express from 'express'
 
@@ -25,6 +27,8 @@ router.use('/chat', chatRoutes);
 router.use('/push', pushRoutes);
 router.use('/consultations', consultationRoutes);
 router.use('/ai-chat', aiChatRoutes);
+router.use('/contact', contactRoutes);
+router.use('/admin/contact-messages', adminContactRoutes);
 router.use('/admin/payouts', adminPayoutRoutes);
 router.use('/admin', adminRefundRoutes);
 router.use('/admin', adminRoutes);

@@ -1,5 +1,6 @@
 import { verifyEmail } from 'Controllers/authController';
 import { TypeOf, z, } from "zod";
+import { CONTACT_STATUSES, CONTACT_TOPICS } from "config/contact";
 import { parsePhoneNumberFromString } from "libphonenumber-js"
 
 
@@ -286,4 +287,23 @@ export const pricingSchema = z.object({
             .min(0, 'The fee can’t be negative')
             .max(30, 'The fee can be at most 30%'),
     }),
+});
+
+// Contact page
+export const contactMessageSchema = z.object({
+    body: z.object({
+        name: z.string().trim().min(2, 'Please tell us your name').max(80),
+        email: z.string().trim().email('Please enter a valid email address').max(200),
+        topic: z.enum(CONTACT_TOPICS, { message: 'Please choose a topic' }),
+        bookingRef: z.string().trim().max(40).optional(),
+        message: z.string().trim().min(20, 'Please tell us a little more (at least 20 characters)').max(3000, 'Please keep your message under 3,000 characters'),
+        website: z.string().max(200).optional(),
+    }),
+});
+
+export const updateContactMessageSchema = z.object({
+    params: z.object({ id: objectId }),
+    body: z
+        .object({ status: z.enum(CONTACT_STATUSES).optional(), note: z.string().max(1000).optional() })
+        .refine((b) => b.status !== undefined || b.note !== undefined, 'Nothing to update'),
 });

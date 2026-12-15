@@ -20,7 +20,8 @@ import { PAYOUTS } from 'config/payouts';
 /**
  * GET /bookings/cancellation-policy (public): the policy's numbers, so the
  * policy page, checkout and dashboards always say the same as the code does.
- * The cancellation fee is not part of it.
+ * Patient-facing only: neither the cancellation fee nor how a consultation is
+ * shared with doctors is part of it.
  */
 export const cancellationPolicyController = (_req: Request, res: Response) => {
     res.set('Cache-Control', 'public, max-age=300');
@@ -31,13 +32,21 @@ export const cancellationPolicyController = (_req: Request, res: Response) => {
             rescheduleCutoffHours: SCHEDULING.changeCutoffHours,
             maxReschedules: SCHEDULING.maxReschedules,
             refundDays: '5–10 business days',
-            doctors: {
-                payoutDay: PAYOUTS.payoutDay,
-                holdHours: PAYOUTS.holdHours,
-                doctorSharePercent: Math.round((1 - PAYOUTS.commissionRate) * 100),
-                commissionPercent: Math.round(PAYOUTS.commissionRate * 100),
-            },
             updatedAt: REFUNDS.policyVersion,
+        },
+    });
+};
+
+/** GET /bookings/cancellation-policy/doctors (doctors and admins): how doctors are paid. */
+export const doctorPolicyController = (_req: Request, res: Response) => {
+    res.set('Cache-Control', 'private, max-age=300');
+    res.status(200).json({
+        status: true,
+        data: {
+            payoutDay: PAYOUTS.payoutDay,
+            holdHours: PAYOUTS.holdHours,
+            doctorSharePercent: Math.round((1 - PAYOUTS.commissionRate) * 100),
+            commissionPercent: Math.round(PAYOUTS.commissionRate * 100),
         },
     });
 };
