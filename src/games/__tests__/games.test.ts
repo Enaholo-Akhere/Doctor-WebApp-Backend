@@ -136,3 +136,34 @@ describe('scores', () => {
         ]);
     });
 });
+
+describe('rate limits behind the Netlify proxy', () => {
+    it("counts each player by their own address, so one player can't use up everyone's limit", async () => {
+        const http = await import('http');
+        const express = (await import('express')).default;
+        const { default: gameRoutes } = await import('games/games.routes');
+        const { errorHandler } = await import('Middleware/errorHandler');
+        const app = express();
+        app.set('trust proxy', 1);
+        app.use(express.json());
+        app.use('/games', gameRoutes);
+        app.use(errorHandler);
+        const server = http.createServer(app).listen(0);
+        const port = (server.address() as { port: number }).port;
+        // Through Netlify, the visitor is first and Netlify's server is last.
+        const register = (visitor: string) =>
+            fetch(`http://127.0.0.1:${port}/games/auth/register`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', 'x-forwarded-for': `${visitor}, 3.120.0.9` },
+                body: JSON.stringify({}),
+            }).then((r) => r.status);
+        try {
+            const first = [];
+            for (let i = 0; i < 6; i++) first.push(await register('41.58.1.1'));
+            expect(first).toEqual([400, 400, 400, 400, 400, 429]);
+            expect(await register('102.89.2.2')).toBe(400);
+        } finally {
+            server.close();
+        }
+    });
+});

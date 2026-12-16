@@ -6,7 +6,7 @@ import { sanitizedUser } from 'Middleware/sanitized';
 import { restrict } from 'Middleware/auth';
 import * as c from './sayit.controller';
 import * as v from './sayit.validation';
-import { clientIp } from './clientIp';
+import { clientIp } from '@utils/clientIp';
 
 const limit = (windowMs: number, max: number, message = 'Too many messages. Please wait a little and try again.') =>
     rateLimit({

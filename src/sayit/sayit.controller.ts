@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import { setRefreshCookie } from 'Controllers/authController';
 import * as s from './sayit.service';
-import { clientIp } from './clientIp';
+import { clientIp } from '@utils/clientIp';
 
 const me = (res: Response) => String(res.locals.auth.id);
 const ok = (res: Response, data?: unknown, status = 200) => res.status(status).json({ status: true, data });

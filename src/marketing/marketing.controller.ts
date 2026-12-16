@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import { clientIp } from '@utils/clientIp';
 import * as subs from './subscriber.service';
 import * as camps from './campaign.service';
 import { verifyLink } from './render';
@@ -67,7 +68,7 @@ export const unsubscribe = async (req: Request, res: Response) => {
     ok(res, await subs.unsubscribeByToken(req.params.token as string, { reason, sendId }));
 };
 
-export const resubscribe = async (req: Request, res: Response) => ok(res, await subs.resubscribeByToken(req.params.token as string, req.ip));
+export const resubscribe = async (req: Request, res: Response) => ok(res, await subs.resubscribeByToken(req.params.token as string, clientIp(req)));
 
 // A 1×1 transparent GIF.
 const PIXEL = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');

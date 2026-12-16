@@ -3,6 +3,7 @@ import rateLimit from 'express-rate-limit';
 import validate from 'DTO_Validations/zod_validate';
 import { asyncHandler } from '@utils/asyncHandler';
 import { sanitizedUser } from 'Middleware/sanitized';
+import { clientIp } from '@utils/clientIp';
 import { getLeaderboard, getMyBest, googleLogin, postScore, registerPlayer } from './games.controller';
 import { googleLoginSchema, leaderboardSchema, myBestSchema, registerPlayerSchema, saveScoreSchema } from './games.validation';
 
@@ -14,6 +15,8 @@ const limit = (per15Min: number) =>
         limit: per15Min,
         standardHeaders: 'draft-7',
         legacyHeaders: false,
+        // Each player by their own address, not the Netlify proxy's.
+        keyGenerator: clientIp,
         message: { status: false, message: 'Too many requests. Please wait a few minutes and try again.' },
     });
 

@@ -8,6 +8,7 @@ import { bestFor, leaderboard, saveScore } from './gameScore.service';
 import { decodedData } from 'types';
 import { captureSubscriber, GAME_CONSENT_TEXT } from 'marketing/subscriber.service';
 import { winston_logger } from '@utils/logger';
+import { clientIp } from '@utils/clientIp';
 
 /** Adds a player who ticked the opt-in box to the marketing list. Never fails the sign-in. */
 const optIn = (req: Request, p: { email: string; name?: string; user?: string; verified: boolean }) =>
@@ -17,7 +18,7 @@ const optIn = (req: Request, p: { email: string; name?: string; user?: string; v
               source: 'game',
               sourceDetail: 'healthy-plate',
               tags: ['healthy-plate'],
-              consent: { method: p.verified ? 'game sign-in with Google' : 'game sign-up form', text: GAME_CONSENT_TEXT, ip: req.ip },
+              consent: { method: p.verified ? 'game sign-in with Google' : 'game sign-up form', text: GAME_CONSENT_TEXT, ip: clientIp(req) },
           }).catch((e) => winston_logger.error(`marketing: opt-in failed: ${e?.message}`))
         : undefined;
 
