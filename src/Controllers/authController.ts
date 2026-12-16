@@ -16,6 +16,16 @@ interface UserAuthInterface {
 }
 
 
+/** The refresh token lives in an httpOnly cookie; /auth/refresh-token reads it back. */
+export const setRefreshCookie = (res: Response, refreshedToken: string) => {
+    res.cookie('refreshedToken', refreshedToken, {
+        httpOnly: true,
+        secure: true,
+        sameSite: 'none',
+        maxAge: Number(process.env.MAX_AGE)
+    });
+}
+
 export const register = async (req: Request<{}, {}, UserSchemaInterface>, res: Response) => {
 
     const body: UserSchemaInterface = req.body
@@ -75,15 +85,8 @@ export const login = async (req: Request, res: Response, next: NextFunction) => 
         next(handleError(error));
         return;
     }
-    const MAX_AGE = Number(process.env.MAX_AGE);
-
     if (data) {
-        res.cookie('refreshedToken', refreshedToken, {
-            httpOnly: true,
-            secure: true,
-            sameSite: 'none',
-            maxAge: MAX_AGE
-        })
+        setRefreshCookie(res, refreshedToken as string);
 
         res.status(200).json({ message, status: true, data, token });
         return

@@ -14,6 +14,7 @@ import PasswordSchema from "models/ResetPasswordSchema";
 import mongoose from 'mongoose';
 import { appError } from '@utils/appError';
 import { sendVerificationEmail } from '@utils/message/nodemailer';
+import { confirmPendingSubscriber } from 'marketing/subscriber.service';
 
 
 export const registerService = async (body: UserSchemaInterface) => {
@@ -88,30 +89,35 @@ export const loginServices = async ({ email, password }: { email: string, passwo
 
         if (!userExist.verified) throw new Error('Please verify your email to login');
 
-        let audience: string | undefined;
-
-        if (userPatient) audience = AUDIENCE.PATIENT;
-        if (userDoctor) audience = AUDIENCE.DOCTOR;
-
-        const id = String(userExist._id);
-        const { token, error } = generateAccessToken({ user: { id }, options: { expiresIn: process.env.ACCESS_TOKEN_EXPIRY } as jwt.SignOptions, audience });
-        const { token: refreshedToken, error: RefTokenError } = generateAccessToken({ user: { id }, options: { expiresIn: process.env.REFRESH_TOKEN_EXPIRY } as jwt.SignOptions, audience })
-
-        const tokenError = error || RefTokenError
-
-        if (tokenError) throw new Error(tokenError);
-
-        const select = '-password -__v -refreshedToken';
-        const updatedUserDoctor = userPatient
-            ? await User.findByIdAndUpdate(id, { refreshedToken }, { new: true }).select(select)
-            : await Doctor.findByIdAndUpdate(id, { refreshedToken }, { new: true }).select(select);
-
+        const { data: updatedUserDoctor, token, refreshedToken } = await issueSession(String(userExist._id), Boolean(userDoctor));
         return { data: updatedUserDoctor, message: 'Login Successful', token, refreshedToken }
     }
     catch (error: any) {
         winston_logger.error(error.message, error.stack);
         return { error, message: error.message, data: {} }
     }
+}
+
+/**
+ * Signs an access and a refresh token for an account that has already passed
+ * every login check, and stores the refresh token on it.
+ */
+export const issueSession = async (id: string, isDoctor: boolean) => {
+    const audience = isDoctor ? AUDIENCE.DOCTOR : AUDIENCE.PATIENT;
+
+    const { token, error } = generateAccessToken({ user: { id }, options: { expiresIn: process.env.ACCESS_TOKEN_EXPIRY } as jwt.SignOptions, audience });
+    const { token: refreshedToken, error: RefTokenError } = generateAccessToken({ user: { id }, options: { expiresIn: process.env.REFRESH_TOKEN_EXPIRY } as jwt.SignOptions, audience })
+
+    const tokenError = error || RefTokenError
+
+    if (tokenError) throw new Error(tokenError);
+
+    const select = '-password -__v -refreshedToken';
+    const data = isDoctor
+        ? await Doctor.findByIdAndUpdate(id, { refreshedToken }, { new: true }).select(select)
+        : await User.findByIdAndUpdate(id, { refreshedToken }, { new: true }).select(select);
+
+    return { data, token: token as string, refreshedToken: refreshedToken as string };
 }
 
 const INVALID_LINK = 'This verification link is invalid. Request a new one below.';
@@ -141,6 +147,8 @@ export const verifyEmailService = async (id: unknown, token: unknown) => {
 
         if (doctor) await Doctor.updateOne({ _id: id }, { verified: true });
         else await User.updateOne({ _id: id }, { verified: true });
+        // A marketing opt-in waits for a verified address (double opt-in).
+        await confirmPendingSubscriber(account.email).catch((e) => winston_logger.error(`marketing: confirm failed: ${e?.message}`));
 
         return { message: 'Email verified successfully' }
     }

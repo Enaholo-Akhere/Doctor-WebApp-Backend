@@ -1,10 +1,11 @@
 import { decodedData } from "types";
 
-export const verifyEmailTemplate = ({ name, _id }: decodedData, token: string) => {
+/** `clientUrl` sends the link to another site of ours (e.g. the game) instead of the main web app. */
+export const verifyEmailTemplate = ({ name, _id }: decodedData, token: string, clientUrl?: string) => {
 
   const devUrl = process.env.DEV_CLIENT_URL;
   const prodUrl = process.env.PROD_CLIENT_URL;
-  const baseUrl = process.env.NODE_ENV === 'production' ? prodUrl : devUrl;
+  const baseUrl = clientUrl || (process.env.NODE_ENV === 'production' ? prodUrl : devUrl);
 
   return `
 <!DOCTYPE html>

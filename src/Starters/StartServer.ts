@@ -11,6 +11,7 @@ import { startLicenceExpiryJob } from 'Services/verificationService';
 import { startReminderJob } from 'Services/reminderService';
 import { startPayoutJob } from 'Services/payoutJob';
 import { startRefundJob } from 'Services/refundJob';
+import { startMarketingJob } from 'marketing/marketing.job';
 const PORT: number = Number(process.env.PORT) || 3000;
 
 const server = http.createServer(app);
@@ -39,6 +40,7 @@ export const startServer = async () => {
         startReminderJob();
         startPayoutJob();
         startRefundJob();
+        startMarketingJob();
         // Not awaited: the server shouldn't wait on this to start listening.
         void ensureDoctorSlugs();
         server.listen(PORT, () => {

@@ -13,6 +13,7 @@ import { stripeWebhook } from 'Controllers/Bookings/StripeBookingController';
 import { flutterwaveWebhook } from 'Controllers/Bookings/flutterwaveBookingController';
 import helmet from 'helmet';
 import { app } from 'Starters/app';
+import { GAME } from 'config/game';
 
 // const app = express();
 app.set('trust proxy', 1);
@@ -20,7 +21,8 @@ app.set('trust proxy', 1);
 const PORT: number = Number(process.env.PORT) || 3000
 
 const corsOptions = {
-    origin: [process.env.DEV_CLIENT_URL || '', process.env.PROD_CLIENT_URL || ''],
+    // The game site (/Game) calls the API too.
+    origin: [process.env.DEV_CLIENT_URL || '', process.env.PROD_CLIENT_URL || '', GAME.clientUrl()].filter(Boolean),
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization']
@@ -34,6 +36,8 @@ app.use(cookieParser());
 
 
 app.post('/api/v1/webhook', express.raw({ type: 'application/json' }), stripeWebhook);
+// CSV imports of the marketing list are bigger than the default 100 KB.
+app.use('/api/v1/admin/marketing/subscribers/import', express.json({ limit: '5mb' }));
 app.use(express.json());
 app.post('/api/v1/flutterwave-webhook', flutterwaveWebhook);
 

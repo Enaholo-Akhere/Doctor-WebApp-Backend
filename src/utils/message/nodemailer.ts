@@ -24,13 +24,13 @@ const transporter = nodemailer.createTransport(
     })
 )
 
-const sendVerificationEmail = async (data: decodedData, token: string) => {
+const sendVerificationEmail = async (data: decodedData, token: string, clientUrl?: string) => {
 
     const mailOptions = <mailOptions>{
         from: `CareConnect <${process.env.AUTH_EMAIL}>`,
         to: data.email,
         subject: 'Verify Your Email',
-        html: verifyEmailTemplate(data, token),
+        html: verifyEmailTemplate(data, token, clientUrl),
     };
     try {
         const sent = await transporter.sendMail(mailOptions);
