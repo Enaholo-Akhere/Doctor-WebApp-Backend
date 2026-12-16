@@ -1,0 +1,47 @@
+import { Request, Response } from 'express';
+import { setRefreshCookie } from 'Controllers/authController';
+import * as s from './sayit.service';
+import { clientIp } from './clientIp';
+
+const me = (res: Response) => String(res.locals.auth.id);
+const ok = (res: Response, data?: unknown, status = 200) => res.status(status).json({ status: true, data });
+
+/** POST /sayit/auth/google */
+export const signIn = async (req: Request, res: Response) => {
+    const { data, token, refreshedToken, profile, created } = await s.sayItSignIn({
+        credential: req.body.credential,
+        birthYear: req.body.birthYear,
+        ip: clientIp(req),
+    });
+    setRefreshCookie(res, refreshedToken);
+    res.status(created ? 201 : 200).json({ status: true, message: 'Signed in with Google', data, token, profile });
+};
+
+export const getMe = async (_req: Request, res: Response) => ok(res, await s.getMe(me(res)));
+export const updateMe = async (req: Request, res: Response) => ok(res, await s.updateMe(me(res), req.body));
+
+/** Public pages may be cached briefly; they hold nothing private. */
+export const publicProfile = async (req: Request, res: Response) => {
+    res.set('Cache-Control', 'public, max-age=15');
+    ok(res, await s.publicProfile(req.params.handle));
+};
+export const send = async (req: Request, res: Response) =>
+    ok(res, await s.sendMessage({ handle: req.params.handle, text: req.body.text, prompt: req.body.prompt, ip: clientIp(req) }), 201);
+
+export const senderThread = async (req: Request, res: Response) => {
+    res.set('Cache-Control', 'no-store');
+    ok(res, await s.senderThread(req.params.key));
+};
+export const senderReply = async (req: Request, res: Response) =>
+    ok(res, await s.senderReply({ key: req.params.key, text: req.body.text, ip: clientIp(req) }), 201);
+
+export const inbox = async (req: Request, res: Response) => ok(res, await s.inbox(me(res), Number(req.query.page) || 1));
+export const thread = async (req: Request, res: Response) => ok(res, await s.ownerThread(me(res), req.params.id));
+export const reply = async (req: Request, res: Response) => ok(res, await s.ownerReply(me(res), req.params.id, req.body.text), 201);
+export const remove = async (req: Request, res: Response) => ok(res, await s.deleteThread(me(res), req.params.id));
+export const block = async (req: Request, res: Response) => ok(res, await s.blockThread(me(res), req.params.id));
+export const report = async (req: Request, res: Response) => ok(res, await s.reportThread(me(res), req.params.id, req.body.reason));
+
+export const listReports = async (req: Request, res: Response) =>
+    ok(res, await s.listReports({ page: Number(req.query.page) || 1, reviewed: req.query.reviewed === 'true' }));
+export const actOnReport = async (req: Request, res: Response) => ok(res, await s.actOnReport(req.params.id, req.body.action));

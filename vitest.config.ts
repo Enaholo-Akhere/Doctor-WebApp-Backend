@@ -9,7 +9,7 @@ export default defineConfig({
         alias: [
             { find: /^@utils\/(.*)$/, replacement: `${src}/utils/$1` },
             {
-                find: /^(ai-chat|games|marketing|config|models|Middleware|Services|Controllers|Routers|DTO_Validations|Starters|utils|types)(\/.*)?$/,
+                find: /^(ai-chat|games|marketing|sayit|config|models|Middleware|Services|Controllers|Routers|DTO_Validations|Starters|utils|types)(\/.*)?$/,
                 replacement: `${src}/$1$2`,
             },
         ],

@@ -36,7 +36,7 @@ export const SUBSCRIBER_STATUSES = ['pending', 'subscribed', 'unsubscribed', 'bo
 export type SubscriberStatus = (typeof SUBSCRIBER_STATUSES)[number];
 
 /** Where a subscriber came from. */
-export const SUBSCRIBER_SOURCES = ['game', 'signup', 'import', 'manual'] as const;
+export const SUBSCRIBER_SOURCES = ['game', 'say-it', 'signup', 'import', 'manual'] as const;
 export type SubscriberSource = (typeof SUBSCRIBER_SOURCES)[number];
 
 export const CAMPAIGN_STATUSES = ['draft', 'scheduled', 'sending', 'sent', 'cancelled'] as const;

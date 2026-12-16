@@ -1,0 +1,54 @@
+import { z } from 'zod';
+import { SAYIT } from 'config/sayit';
+
+const text = z
+    .string({ required_error: 'Write a message first' })
+    .trim()
+    .min(2, 'Write a little more first')
+    .max(SAYIT.maxText, `Keep it under ${SAYIT.maxText} characters`);
+const handle = z.string().trim().min(3).max(20);
+const key = z.string().min(20).max(64).regex(/^[A-Za-z0-9_-]+$/, 'Conversation not found');
+const id = z.string().regex(/^[a-f0-9]{24}$/i, 'Conversation not found');
+const thisYear = new Date().getUTCFullYear();
+
+export const signInSchema = z.object({
+    body: z.object({
+        credential: z.string({ required_error: 'Google credential is required' }).min(20, 'Invalid Google credential'),
+        birthYear: z.number().int().min(thisYear - 110).max(thisYear).optional(),
+    }),
+});
+
+export const updateMeSchema = z.object({
+    body: z
+        .object({
+            handle: handle.optional(),
+            prompt: z.string().trim().min(2).max(80).optional(),
+            displayName: z.string().trim().min(1).max(40).optional(),
+            paused: z.boolean().optional(),
+            emailAlerts: z.boolean().optional(),
+        })
+        .strict(),
+});
+
+export const handleSchema = z.object({ params: z.object({ handle }) });
+
+export const sendSchema = z.object({
+    params: z.object({ handle }),
+    body: z.object({ text, prompt: z.string().trim().max(80).optional() }),
+});
+
+export const keySchema = z.object({ params: z.object({ key }) });
+export const senderReplySchema = z.object({ params: z.object({ key }), body: z.object({ text }) });
+
+export const inboxSchema = z.object({ query: z.object({ page: z.coerce.number().int().min(1).max(1000).optional() }) });
+export const threadSchema = z.object({ params: z.object({ id }) });
+export const ownerReplySchema = z.object({ params: z.object({ id }), body: z.object({ text }) });
+export const reportSchema = z.object({ params: z.object({ id }), body: z.object({ reason: z.string().trim().max(300).optional() }) });
+
+export const listReportsSchema = z.object({
+    query: z.object({ page: z.coerce.number().int().min(1).max(1000).optional(), reviewed: z.enum(['true', 'false']).optional() }),
+});
+export const actOnReportSchema = z.object({
+    params: z.object({ id }),
+    body: z.object({ action: z.enum(['dismiss', 'remove', 'ban']) }),
+});

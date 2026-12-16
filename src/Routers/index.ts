@@ -14,6 +14,7 @@ import fileRoutes from './files';
 import contactRoutes from './contact';
 import adminContactRoutes from './adminContact';
 import gameRoutes from 'games/games.routes';
+import { adminSayItRoutes, sayItRoutes } from 'sayit/sayit.routes';
 import { adminMarketingRoutes, publicMarketingRoutes } from 'marketing/marketing.routes';
 
 import express from 'express'
@@ -32,11 +33,13 @@ router.use('/ai-chat', aiChatRoutes);
 router.use('/contact', contactRoutes);
 router.use('/admin/contact-messages', adminContactRoutes);
 router.use('/admin/marketing', adminMarketingRoutes);
+router.use('/admin/sayit', adminSayItRoutes);
 router.use('/marketing', publicMarketingRoutes);
 router.use('/admin/payouts', adminPayoutRoutes);
 router.use('/admin', adminRefundRoutes);
 router.use('/admin', adminRoutes);
 router.use('/files', fileRoutes);
 router.use('/games', gameRoutes);
+router.use('/sayit', sayItRoutes);
 
 export default router;

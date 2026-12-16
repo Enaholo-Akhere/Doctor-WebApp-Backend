@@ -14,7 +14,8 @@ export type Segment = { sources?: SubscriberSource[]; tagsAny?: string[]; tagsNo
 
 /** The subscribers a segment means. Only "subscribed" people ever get a campaign. */
 export const segmentQuery = (s: Segment = {}) => {
-    const q: Record<string, unknown> = { status: 'subscribed' };
+    // Minors (sign-ups under 18) never get campaigns until they come of age.
+    const q: Record<string, unknown> = { status: 'subscribed', $or: [{ minorUntil: null }, { minorUntil: { $lte: new Date() } }] };
     if (s.sources?.length) q.source = { $in: s.sources };
     const tags: Record<string, unknown> = {};
     if (s.tagsAny?.length) tags.$in = cleanTags(s.tagsAny);

@@ -24,6 +24,14 @@ const SubscriberSchema = new mongoose.Schema(
             text: { type: String, maxlength: 500 },
             ip: { type: String, maxlength: 64 },
         },
+        /** Estimated from the sign-up IP address (geoip-lite). */
+        location: {
+            country: { type: String, maxlength: 4 },
+            region: { type: String, maxlength: 80 },
+            city: { type: String, maxlength: 80 },
+        },
+        /** Under 18 until this date: kept on the list but never sent campaigns until then. */
+        minorUntil: { type: Date },
         subscribedAt: { type: Date },
         unsubscribedAt: { type: Date },
         unsubscribeReason: { type: String, maxlength: 500 },

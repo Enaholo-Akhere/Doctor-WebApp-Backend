@@ -1,0 +1,391 @@
+import crypto from 'crypto';
+import geoip from 'geoip-lite';
+import mongoose from 'mongoose';
+import { appError } from '@utils/appError';
+import { winston_logger } from '@utils/logger';
+import { RESERVED_HANDLES, SAYIT } from 'config/sayit';
+import { googleLoginService, verifyGoogleCredential } from 'games/playerAuth.service';
+import { captureSubscriber } from 'marketing/subscriber.service';
+import { checkMessage } from './filter';
+import { SayItBan, SayItMessage, SayItProfile, SayItThread } from './sayit.models';
+import { notifyNewMessage } from './sayit.notify';
+
+type Location = { country?: string; region?: string; city?: string };
+
+// ---------- helpers ----------
+
+export const ageThisYear = (birthYear: number, now = new Date()) => now.getUTCFullYear() - birthYear;
+
+/** By this date they have certainly turned 18 (birth year alone can't be more exact). */
+export const minorUntilFor = (birthYear: number) => new Date(Date.UTC(birthYear + SAYIT.adultAge + 1, 0, 1));
+
+/** Estimated city and country for an IP address; nothing for private or unknown ones. */
+export const locate = (ip?: string): Location | undefined => {
+    if (!ip) return undefined;
+    const geo = geoip.lookup(ip.replace(/^::ffff:/, ''));
+    if (!geo) return undefined;
+    return { country: geo.country || undefined, region: geo.region || undefined, city: geo.city || undefined };
+};
+
+export const hashIp = (ip?: string) =>
+    crypto.createHmac('sha256', SAYIT.ipSecret()).update((ip || 'unknown').replace(/^::ffff:/, '')).digest('hex');
+
+const hashKey = (key: string) => crypto.createHash('sha256').update(key).digest('hex');
+
+const ensureKind = (text: string) => {
+    const r = checkMessage(text);
+    if (!r.ok) throw appError({ message: r.message, statusCode: 422, extras: { reason: r.reason } });
+    return text.trim().replace(/\n{3,}/g, '\n\n');
+};
+
+const HANDLE = /^[a-z0-9_]{3,20}$/;
+
+const slug = (name: string) =>
+    name
+        .toLowerCase()
+        .normalize('NFKD')
+        .replace(/[̀-ͯ]/g, '')
+        .replace(/[^a-z0-9]+/g, '')
+        .slice(0, 14) || 'friend';
+
+/** A free, unreserved handle based on their name: "ada", then "ada27", "ada4810"... */
+const freeHandle = async (name: string) => {
+    const base = slug(name).padEnd(3, '0');
+    for (let i = 0; i < 20; i++) {
+        const h = i === 0 ? base : `${base}${crypto.randomInt(10 ** Math.min(1 + Math.floor(i / 4), 5))}`;
+        if (!RESERVED_HANDLES.has(h) && !(await SayItProfile.exists({ handle: h }))) return h;
+    }
+    return `${base.slice(0, 10)}${crypto.randomBytes(4).toString('hex')}`;
+};
+
+const isBanned = async (ipHash: string) => Boolean(await SayItBan.exists({ ipHash, until: { $gt: new Date() } }));
+
+const firstName = (name: string) => name.trim().split(/\s+/)[0]?.slice(0, 40) || 'Friend';
+
+export const profileView = (p: InstanceType<typeof SayItProfile>) => ({
+    handle: p.handle,
+    displayName: p.displayName,
+    prompt: p.prompt,
+    paused: p.paused,
+    emailAlerts: p.emailAlerts,
+    link: `${SAYIT.clientUrl()}/say-it/${p.handle}`,
+});
+
+// ---------- sign in ----------
+
+/**
+ * Google sign-in for Say It. A first sign-in needs their birth year: under 15s
+ * are turned away before any account is made. Everyone who signs in joins the
+ * marketing list (the sign-in screen says so); under-18s are kept off campaigns.
+ */
+export const sayItSignIn = async ({ credential, birthYear, ip }: { credential: string; birthYear?: number; ip?: string }) => {
+    const google = await verifyGoogleCredential(credential);
+    let profile = await SayItProfile.findOne({ email: google.email });
+
+    if (!profile) {
+        if (!birthYear) {
+            throw appError({ message: 'Tell us your birth year to create your link', statusCode: 428, extras: { reason: 'birth-year' } });
+        }
+        if (ageThisYear(birthYear) < SAYIT.minAge) {
+            throw appError({ message: `Say It is for people aged ${SAYIT.minAge} and over.`, statusCode: 403, extras: { reason: 'too-young' } });
+        }
+    }
+
+    const session = await googleLoginService(credential);
+    if (!session.data) throw appError({ message: 'Google sign-in failed. Please try again.', statusCode: 401 });
+    const account = session.data as unknown as { _id: mongoose.Types.ObjectId; name: string; email: string };
+
+    let created = false;
+    if (!profile) {
+        try {
+            profile = await SayItProfile.create({
+                user: account._id,
+                handle: await freeHandle(google.name),
+                displayName: firstName(google.name),
+                email: google.email,
+                birthYear,
+            });
+            created = true;
+        } catch (e: any) {
+            // Two sign-ins at once: the other one made it.
+            if (e?.code !== 11000) throw e;
+            profile = await SayItProfile.findOne({ email: google.email });
+            if (!profile) throw e;
+        }
+    }
+
+    await captureSubscriber({
+        email: google.email,
+        name: account.name,
+        user: String(account._id),
+        source: 'say-it',
+        sourceDetail: 'say-it',
+        tags: ['say-it', ...(ageThisYear(profile.birthYear) < SAYIT.adultAge ? ['under-18'] : [])],
+        verified: true,
+        consent: { method: 'Say It sign-in with Google (notice)', text: SAYIT.noticeText, ip },
+        location: locate(ip),
+        minorUntil: ageThisYear(profile.birthYear) < SAYIT.adultAge ? minorUntilFor(profile.birthYear) : undefined,
+        // Joining was a notice, not a ticked box: never undo an earlier unsubscribe.
+        revive: false,
+    }).catch((e) => winston_logger.error(`sayit: lead capture failed: ${e?.message}`));
+
+    return { ...session, profile: profileView(profile), created };
+};
+
+// ---------- the recipient's own settings ----------
+
+const ownProfile = async (userId: string) => {
+    const p = await SayItProfile.findOne({ user: userId });
+    if (!p) throw appError({ message: 'Sign in with Google to get your Say It link', statusCode: 404 });
+    return p;
+};
+
+export const getMe = async (userId: string) => {
+    const p = await ownProfile(userId);
+    const unread = await SayItThread.aggregate([
+        { $match: { owner: p._id, status: 'open' } },
+        { $group: { _id: null, n: { $sum: '$ownerUnread' } } },
+    ]);
+    return { ...profileView(p), unread: unread[0]?.n ?? 0 };
+};
+
+export const updateMe = async (
+    userId: string,
+    patch: { handle?: string; prompt?: string; paused?: boolean; emailAlerts?: boolean; displayName?: string },
+) => {
+    const p = await ownProfile(userId);
+    if (patch.handle !== undefined) {
+        const h = patch.handle.trim().toLowerCase();
+        if (!HANDLE.test(h)) throw appError({ message: 'Use 3–20 letters, numbers or underscores', statusCode: 400 });
+        if (RESERVED_HANDLES.has(h)) throw appError({ message: 'That link is taken', statusCode: 409 });
+        if (h !== p.handle && (await SayItProfile.exists({ handle: h }))) throw appError({ message: 'That link is taken', statusCode: 409 });
+        p.handle = h;
+    }
+    if (patch.prompt !== undefined) p.prompt = ensureKind(patch.prompt).slice(0, 80);
+    if (patch.displayName !== undefined) p.displayName = ensureKind(patch.displayName).slice(0, 40);
+    if (patch.paused !== undefined) p.paused = patch.paused;
+    if (patch.emailAlerts !== undefined) p.emailAlerts = patch.emailAlerts;
+    await p.save();
+    return profileView(p);
+};
+
+// ---------- senders (anonymous) ----------
+
+export const publicProfile = async (handle: string) => {
+    const p = await SayItProfile.findOne({ handle: handle.toLowerCase() });
+    if (!p) throw appError({ message: "This Say It link doesn't exist", statusCode: 404 });
+    return { handle: p.handle, displayName: p.displayName, prompt: p.prompt, paused: p.paused, prompts: SAYIT.prompts };
+};
+
+const refuseBlocked = async (owner: InstanceType<typeof SayItProfile>, ipHash: string) => {
+    if ((await isBanned(ipHash)) || owner.blockedIpHashes.includes(ipHash)) {
+        throw appError({ message: "You can't send messages to this person.", statusCode: 403 });
+    }
+};
+
+/** A new anonymous message. Returns the secret key that lets the sender follow the conversation. */
+export const sendMessage = async ({ handle, text, prompt, ip }: { handle: string; text: string; prompt?: string; ip?: string }) => {
+    const clean = ensureKind(text);
+    const owner = await SayItProfile.findOne({ handle: handle.toLowerCase() });
+    if (!owner) throw appError({ message: "This Say It link doesn't exist", statusCode: 404 });
+    if (owner.paused) throw appError({ message: `${owner.displayName} isn't receiving messages right now.`, statusCode: 409 });
+    const ipHash = hashIp(ip);
+    await refuseBlocked(owner, ipHash);
+
+    const key = crypto.randomBytes(24).toString('base64url');
+    const thread = await SayItThread.create({
+        owner: owner._id,
+        keyHash: hashKey(key),
+        prompt: prompt?.slice(0, 80),
+        senderIp: ip?.replace(/^::ffff:/, '').slice(0, 64),
+        senderIpHash: ipHash,
+        senderLocation: locate(ip),
+        lastText: clean.slice(0, 120),
+        lastFrom: 'sender',
+        ownerUnread: 1,
+    });
+    await SayItMessage.create({ thread: thread._id, from: 'sender', text: clean });
+    await notifyNewMessage(owner).catch((e) => winston_logger.error(`sayit: alert failed: ${e?.message}`));
+    return { key, to: owner.displayName };
+};
+
+const messagesOf = async (threadId: mongoose.Types.ObjectId) =>
+    (await SayItMessage.find({ thread: threadId }).sort({ createdAt: 1 }).limit(500).lean()).map((m) => ({
+        id: String(m._id),
+        from: m.from,
+        text: m.text,
+        at: m.createdAt,
+    }));
+
+const threadByKey = async (key: string) => {
+    const t = await SayItThread.findOne({ keyHash: hashKey(key) });
+    if (!t) throw appError({ message: 'Conversation not found', statusCode: 404 });
+    return t;
+};
+
+/** The sender's side of a conversation. */
+export const senderThread = async (key: string) => {
+    const t = await threadByKey(key);
+    const owner = await SayItProfile.findById(t.owner).select('displayName handle');
+    const open = t.status === 'open' && !t.blocked;
+    if (t.senderUnread) await SayItThread.updateOne({ _id: t._id }, { senderUnread: 0 });
+    return {
+        to: owner?.displayName ?? 'Someone',
+        handle: owner?.handle,
+        prompt: t.prompt,
+        open,
+        messages: open ? await messagesOf(t._id) : [],
+    };
+};
+
+export const senderReply = async ({ key, text, ip }: { key: string; text: string; ip?: string }) => {
+    const clean = ensureKind(text);
+    const t = await threadByKey(key);
+    if (t.status !== 'open' || t.blocked) throw appError({ message: 'This conversation has been closed.', statusCode: 410 });
+    if (await isBanned(hashIp(ip))) throw appError({ message: "You can't send messages to this person.", statusCode: 403 });
+    const owner = await SayItProfile.findById(t.owner);
+    if (!owner) throw appError({ message: 'Conversation not found', statusCode: 404 });
+
+    const m = await SayItMessage.create({ thread: t._id, from: 'sender', text: clean });
+    await SayItThread.updateOne(
+        { _id: t._id },
+        { $inc: { ownerUnread: 1 }, lastMessageAt: new Date(), lastText: clean.slice(0, 120), lastFrom: 'sender' },
+    );
+    await notifyNewMessage(owner).catch((e) => winston_logger.error(`sayit: alert failed: ${e?.message}`));
+    return { id: String(m._id), from: 'sender' as const, text: clean, at: m.createdAt };
+};
+
+// ---------- the recipient's inbox ----------
+
+export const inbox = async (userId: string, page = 1) => {
+    const p = await ownProfile(userId);
+    const limit = 30;
+    const q = { owner: p._id, status: 'open' };
+    const [rows, total] = await Promise.all([
+        SayItThread.find(q).sort({ lastMessageAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+        SayItThread.countDocuments(q),
+    ]);
+    return {
+        threads: rows.map((t) => ({
+            id: String(t._id),
+            prompt: t.prompt,
+            lastText: t.lastText,
+            lastFrom: t.lastFrom,
+            lastMessageAt: t.lastMessageAt,
+            unread: t.ownerUnread,
+        })),
+        total,
+        page,
+        pages: Math.max(1, Math.ceil(total / limit)),
+    };
+};
+
+const ownThread = async (userId: string, id: string) => {
+    const p = await ownProfile(userId);
+    if (!mongoose.isValidObjectId(id)) throw appError({ message: 'Conversation not found', statusCode: 404 });
+    const t = await SayItThread.findOne({ _id: id, owner: p._id, status: 'open' });
+    if (!t) throw appError({ message: 'Conversation not found', statusCode: 404 });
+    return { p, t };
+};
+
+export const ownerThread = async (userId: string, id: string) => {
+    const { t } = await ownThread(userId, id);
+    if (t.ownerUnread) await SayItThread.updateOne({ _id: t._id }, { ownerUnread: 0 });
+    return { id: String(t._id), prompt: t.prompt, blocked: t.blocked, messages: await messagesOf(t._id) };
+};
+
+export const ownerReply = async (userId: string, id: string, text: string) => {
+    const clean = ensureKind(text);
+    const { t } = await ownThread(userId, id);
+    if (t.blocked) throw appError({ message: 'You blocked this person.', statusCode: 410 });
+    const m = await SayItMessage.create({ thread: t._id, from: 'owner', text: clean });
+    await SayItThread.updateOne(
+        { _id: t._id },
+        { $inc: { senderUnread: 1 }, lastMessageAt: new Date(), lastText: clean.slice(0, 120), lastFrom: 'owner' },
+    );
+    return { id: String(m._id), from: 'owner' as const, text: clean, at: m.createdAt };
+};
+
+export const deleteThread = async (userId: string, id: string) => {
+    const { t } = await ownThread(userId, id);
+    t.status = 'deleted';
+    await t.save();
+};
+
+/** Stops this sender writing to them again, from any conversation. */
+export const blockThread = async (userId: string, id: string) => {
+    const { p, t } = await ownThread(userId, id);
+    t.blocked = true;
+    t.status = 'deleted';
+    await t.save();
+    if (t.senderIpHash) await SayItProfile.updateOne({ _id: p._id }, { $addToSet: { blockedIpHashes: t.senderIpHash } });
+};
+
+/** Sends the conversation to CareConnect admins, and blocks the sender. */
+export const reportThread = async (userId: string, id: string, reason?: string) => {
+    const { p, t } = await ownThread(userId, id);
+    t.status = 'reported';
+    t.blocked = true;
+    t.reportReason = reason?.slice(0, 300);
+    t.reportedAt = new Date();
+    await t.save();
+    if (t.senderIpHash) await SayItProfile.updateOne({ _id: p._id }, { $addToSet: { blockedIpHashes: t.senderIpHash } });
+};
+
+// ---------- admins ----------
+
+export const listReports = async ({ page = 1, reviewed = false }: { page?: number; reviewed?: boolean }) => {
+    const limit = 20;
+    const q = { status: 'reported', reviewedAt: reviewed ? { $ne: null } : null };
+    const [rows, total] = await Promise.all([
+        SayItThread.find(q).sort({ reportedAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+        SayItThread.countDocuments(q),
+    ]);
+    const owners = await SayItProfile.find({ _id: { $in: rows.map((r) => r.owner) } }).select('handle displayName email').lean();
+    const byId = new Map(owners.map((o) => [String(o._id), o]));
+    const reports = await Promise.all(
+        rows.map(async (t) => {
+            const o = byId.get(String(t.owner));
+            return {
+                id: String(t._id),
+                owner: o ? { handle: o.handle, name: o.displayName, email: o.email } : null,
+                reason: t.reportReason,
+                reportedAt: t.reportedAt,
+                reviewedAt: t.reviewedAt,
+                reviewAction: t.reviewAction,
+                sender: { ip: t.senderIp ?? null, location: t.senderLocation ?? null },
+                messages: await messagesOf(t._id),
+            };
+        }),
+    );
+    return { reports, total, page, pages: Math.max(1, Math.ceil(total / limit)) };
+};
+
+/** dismiss: nothing wrong. remove: delete the messages. ban: also stop this sender everywhere for a while. */
+export const actOnReport = async (id: string, action: 'dismiss' | 'remove' | 'ban') => {
+    if (!mongoose.isValidObjectId(id)) throw appError({ message: 'Report not found', statusCode: 404 });
+    const t = await SayItThread.findOne({ _id: id, status: 'reported' });
+    if (!t) throw appError({ message: 'Report not found', statusCode: 404 });
+    if (action === 'remove' || action === 'ban') await SayItMessage.deleteMany({ thread: t._id });
+    if (action === 'ban' && t.senderIpHash) {
+        await SayItBan.create({
+            ipHash: t.senderIpHash,
+            until: new Date(Date.now() + SAYIT.banDays * 86_400_000),
+            reason: t.reportReason,
+        });
+    }
+    t.reviewedAt = new Date();
+    t.reviewAction = action;
+    await t.save();
+};
+
+/** Forgets anonymous senders' IP addresses and locations once they're old. */
+export const clearOldSenderData = async (now = new Date()) => {
+    const cutoff = new Date(now.getTime() - SAYIT.senderDataDays * 86_400_000);
+    const r = await SayItThread.updateMany(
+        { createdAt: { $lt: cutoff }, $or: [{ senderIp: { $ne: null } }, { 'senderLocation.country': { $ne: null } }] },
+        { $unset: { senderIp: '', senderLocation: '' } },
+    );
+    await SayItBan.deleteMany({ until: { $lt: now } });
+    return r.modifiedCount;
+};

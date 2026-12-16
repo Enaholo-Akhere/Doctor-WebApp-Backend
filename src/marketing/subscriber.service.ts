@@ -24,6 +24,14 @@ type Capture = {
     /** True when the email address is already proven (Google, or a verified account). */
     verified: boolean;
     consent: { method: string; text?: string; ip?: string };
+    location?: { country?: string; region?: string; city?: string };
+    minorUntil?: Date;
+    /**
+     * Whether this capture may re-subscribe someone who unsubscribed. True for a
+     * fresh, explicit opt-in (ticking a box); false when joining was only a
+     * notice at sign-in, so an earlier unsubscribe always stands.
+     */
+    revive?: boolean;
 };
 
 /**
@@ -36,6 +44,7 @@ export const captureSubscriber = async (c: Capture) => {
     const now = new Date();
     const existing = await Subscriber.findOne({ email });
     const consent = { at: now, method: c.consent.method, text: c.consent.text, ip: c.consent.ip };
+    const revive = c.revive ?? true;
 
     if (!existing) {
         return Subscriber.create({
@@ -48,13 +57,18 @@ export const captureSubscriber = async (c: Capture) => {
             status: c.verified ? 'subscribed' : 'pending',
             subscribedAt: c.verified ? now : undefined,
             consent,
+            location: c.location,
+            minorUntil: c.minorUntil,
         });
     }
 
     existing.tags = cleanTags([...(existing.tags ?? []), ...(c.tags ?? [])]);
     if (!existing.name && c.name) existing.name = c.name;
     if (!existing.user && c.user) existing.user = c.user as never;
-    if (existing.status === 'unsubscribed' || existing.status === 'pending') {
+    if (c.location && !existing.location?.country) existing.location = c.location as never;
+    // A later, younger birth year only ever extends the protection.
+    if (c.minorUntil && (!existing.minorUntil || existing.minorUntil < c.minorUntil)) existing.minorUntil = c.minorUntil;
+    if ((existing.status === 'unsubscribed' && revive) || existing.status === 'pending') {
         existing.status = c.verified ? 'subscribed' : 'pending';
         existing.consent = consent as never;
         if (c.verified) existing.subscribedAt = now;
@@ -109,10 +123,12 @@ export const subscribersCsv = async (f: SubscriberFilter) => {
     const rows = await Subscriber.find(toQuery(f)).sort({ createdAt: -1 }).select('-token').lean();
     return toCsv(
         ['email', 'name', 'status', 'source', 'source_detail', 'tags', 'joined_at', 'subscribed_at', 'unsubscribed_at', 'unsubscribe_reason',
-            'consent_at', 'consent_method', 'consent_text', 'emails_sent', 'opens', 'clicks', 'last_emailed_at', 'last_opened_at', 'last_clicked_at'],
+            'consent_at', 'consent_method', 'consent_text', 'consent_ip', 'country', 'region', 'city', 'under_18_until', 'emails_sent', 'opens', 'clicks', 'last_emailed_at', 'last_opened_at', 'last_clicked_at'],
         rows.map((s) => [
             s.email, s.name, s.status, s.source, s.sourceDetail ?? '', (s.tags ?? []).join(' '), day(s.createdAt), day(s.subscribedAt),
             day(s.unsubscribedAt), s.unsubscribeReason ?? '', day(s.consent?.at), s.consent?.method ?? '', s.consent?.text ?? '',
+            s.consent?.ip ?? '', s.location?.country ?? '', s.location?.region ?? '', s.location?.city ?? '',
+            s.minorUntil && s.minorUntil > new Date() ? day(s.minorUntil) : '',
             s.stats?.sent ?? 0, s.stats?.opened ?? 0, s.stats?.clicked ?? 0, day(s.lastEmailedAt), day(s.lastOpenedAt), day(s.lastClickedAt),
         ]),
     );
