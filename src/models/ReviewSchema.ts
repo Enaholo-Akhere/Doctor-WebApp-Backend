@@ -13,13 +13,13 @@ const reviewSchema = new mongoose.Schema<ReviewSchemaInterface>(
   { timestamps: true }
 );
 
-reviewSchema.pre(/^find/, function (next) {
+// No next(): a hook that just returns works in mongoose 8 and 9.
+reviewSchema.pre(/^find/, function () {
   const query = this as mongoose.Query<any, any>;
   query.populate({
     path: 'user',
     select: 'name photo'
   });
-  next();
 });
 
 reviewSchema.statics.calculateAverageRating = async function (doctorId: string) {
