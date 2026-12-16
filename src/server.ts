@@ -14,6 +14,7 @@ import { flutterwaveWebhook } from 'Controllers/Bookings/flutterwaveBookingContr
 import helmet from 'helmet';
 import { app } from 'Starters/app';
 import { GAME } from 'config/game';
+import { SAYIT } from 'config/sayit';
 
 // const app = express();
 app.set('trust proxy', 1);
@@ -21,8 +22,8 @@ app.set('trust proxy', 1);
 const PORT: number = Number(process.env.PORT) || 3000
 
 const corsOptions = {
-    // The game site (/Game) calls the API too.
-    origin: [process.env.DEV_CLIENT_URL || '', process.env.PROD_CLIENT_URL || '', GAME.clientUrl()].filter(Boolean),
+    // The game site (/Game) and Say It (/SayIt) call the API too.
+    origin: [process.env.DEV_CLIENT_URL || '', process.env.PROD_CLIENT_URL || '', GAME.clientUrl(), SAYIT.clientUrl()].filter(Boolean),
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization']

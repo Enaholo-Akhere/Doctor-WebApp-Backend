@@ -68,7 +68,7 @@ export const profileView = (p: InstanceType<typeof SayItProfile>) => ({
     prompt: p.prompt,
     paused: p.paused,
     emailAlerts: p.emailAlerts,
-    link: `${SAYIT.clientUrl()}/say-it/${p.handle}`,
+    link: `${SAYIT.clientUrl()}/${p.handle}`,
 });
 
 // ---------- sign in ----------

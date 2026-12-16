@@ -10,7 +10,7 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&
 
 /** The alert email. It never includes the message itself: that stays private in their inbox. */
 export const alertEmail = (name: string, count: number) => {
-    const inbox = `${SAYIT.clientUrl()}/say-it/inbox`;
+    const inbox = `${SAYIT.clientUrl()}/inbox`;
     const subject = count > 1 ? `💌 ${count} new kind messages are waiting for you` : '💌 Someone sent you a kind message';
     const lead = count > 1 ? `You have ${count} new anonymous messages on Say It.` : 'Someone just sent you an anonymous message on Say It.';
     const html = `<!doctype html><html><body style="margin:0;background:#effaf8;font-family:Arial,Helvetica,sans-serif;color:#032c29">

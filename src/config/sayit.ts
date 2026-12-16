@@ -1,15 +1,18 @@
 import crypto from 'crypto';
 
 /**
- * Settings for CareConnect – Say It: kind, anonymous messages, served by the
- * game site (/say-it). Recipients sign in with Google only; senders never do.
+ * Settings for CareConnect – Say It: kind, anonymous messages, served by its
+ * own site (/SayIt). Recipients sign in with Google only; senders never do.
  */
 const dev = process.env.NODE_ENV !== 'production';
 
 export const SAYIT = {
-    /** The site serving the Say It pages (the game site): email links point here. */
+    /** The Say It site: links (yoursite/handle) and email links point here. */
     clientUrl: () =>
-        (dev ? process.env.GAME_DEV_CLIENT_URL || 'http://localhost:5174' : process.env.GAME_PROD_CLIENT_URL || '').replace(/\/$/, ''),
+        (dev
+            ? process.env.SAYIT_DEV_CLIENT_URL || 'http://localhost:5175'
+            : process.env.SAYIT_PROD_CLIENT_URL || 'https://careconnect-say-it.netlify.app'
+        ).replace(/\/$/, ''),
     /** Youngest age (this calendar year) allowed to create a Say It link. */
     minAge: 15,
     /** Under this age, someone's email is kept off marketing campaigns. */
@@ -39,6 +42,6 @@ export const SAYIT = {
 
 /** Paths of the Say It pages that a handle must never take. */
 export const RESERVED_HANDLES = new Set([
-    'inbox', 't', 'u', 'admin', 'api', 'login', 'logout', 'signin', 'signup', 'settings', 'say-it', 'sayit', 'careconnect',
+    'inbox', 't', 'u', 'admin', 'api', 'login', 'logout', 'signin', 'signup', 'settings', 'say-it', 'sayit', 'careconnect', 'robots', 'sitemap', 'manifest', 'favicon', 'icon',
     'support', 'help', 'about', 'privacy', 'terms', 'me', 'new', 'null', 'undefined',
 ]);

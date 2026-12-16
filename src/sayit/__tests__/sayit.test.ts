@@ -105,7 +105,7 @@ describe('sign in with Google', () => {
         const r = await recipient();
         expect(r.created).toBe(true);
         expect(r.profile.handle).toBe('adaobi');
-        expect(r.profile.link).toBe('http://localhost:5174/say-it/adaobi');
+        expect(r.profile.link).toBe('http://localhost:5175/adaobi');
 
         const s = await Subscriber.findOne({ email: 'ada@x.com' });
         expect(s?.status).toBe('subscribed');
@@ -270,7 +270,7 @@ describe('email alerts', () => {
         const first = (sendMail.mock.calls[0] as unknown as [{ to: string; subject: string; html: string }])[0];
         expect(first.to).toBe('ada@x.com');
         expect(first.subject).toMatch(/kind message/);
-        expect(first.html).toContain('http://localhost:5174/say-it/inbox');
+        expect(first.html).toContain('http://localhost:5175/inbox');
         // The message itself is never in the email.
         expect(first.html).not.toContain('First kind note');
 
