@@ -18,7 +18,7 @@ export default defineConfig({
         include: ['src/**/*.test.ts'],
         environment: 'node',
         // Never send a real refund from a test.
-        env: { REFUND_GATEWAY: 'mock' },
+        env: { REFUND_GATEWAY: 'mock', BOOKING_PAYMENTS: 'on' },
         // Tests that start an in-memory MongoDB can exceed the 5s default when files run in parallel.
         testTimeout: 20_000,
     },

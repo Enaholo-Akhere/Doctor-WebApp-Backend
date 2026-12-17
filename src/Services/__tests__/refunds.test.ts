@@ -318,6 +318,27 @@ describe('doctor cancellations', () => {
     });
 });
 
+describe('while CareConnect payments are paused', () => {
+    it('holds refunds without sending them, and sends them once payments are back on', async () => {
+        const calls = recordingGateway();
+        const [doctor, patient] = await Promise.all([createDoctor(), createPatient()]);
+        const b = await paid(doctor, patient);
+        process.env.BOOKING_PAYMENTS = 'off';
+        try {
+            const { booking, refund } = await cancelBookingByPatient({ bookingId: String(b._id), userId: String(patient._id), now: NOW });
+            expect(booking.status).toBe('cancelled');
+            expect(refund).toMatchObject({ status: 'pending', attempts: 0, lastError: 'Held: payments are paused' });
+            expect(await runRefundJob(new Date(NOW.getTime() + 2 * H))).toEqual({ retried: 0, checked: 0 });
+            expect(calls).toHaveLength(0);
+        } finally {
+            process.env.BOOKING_PAYMENTS = 'on';
+        }
+        await runRefundJob(new Date(NOW.getTime() + 2 * H));
+        expect(calls).toHaveLength(1);
+        expect(await Refund.findOne({ booking: b._id }).lean()).toMatchObject({ status: 'succeeded', attempts: 1 });
+    });
+});
+
 describe('failures and retries', () => {
     it('a failed refund still cancels, is retried by the job, and succeeds without sending twice', async () => {
         let fail = true;

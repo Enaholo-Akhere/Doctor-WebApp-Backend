@@ -5,6 +5,7 @@ import { REFUNDS } from 'config/refunds';
 import { patientPaidUsdCents } from 'Services/pricingService';
 import { syncEarningSafely } from 'Services/earningsService';
 import { refundGateway } from 'Services/refundGateway';
+import { bookingPaymentsOn } from 'config/payments';
 import { notifyRefundUpdate } from 'Services/refundNotifications';
 import { winston_logger } from '@utils/logger';
 
@@ -217,6 +218,14 @@ const nextAttempt = (attempts: number, now: Date) =>
 
 /** Sends one refund to its processor. Only one caller can send it at a time. */
 export const processRefund = async (refundId: unknown, now = new Date()): Promise<RefundDoc | null> => {
+    // Payments paused: keep the refund and try again in an hour, without using up an attempt.
+    if (!bookingPaymentsOn()) {
+        await Refund.updateOne(
+            { _id: refundId, status: { $in: ['pending', 'failed'] } },
+            { $set: { lastError: 'Held: payments are paused', nextAttemptAt: new Date(now.getTime() + HOUR) } }
+        );
+        return Refund.findById(refundId);
+    }
     const claimed = await Refund.findOneAndUpdate(
         { _id: refundId, status: { $in: ['pending', 'failed'] } },
         { $set: { status: 'processing', nextAttemptAt: null }, $inc: { attempts: 1 } },
@@ -293,6 +302,7 @@ export const applyProviderRefundStatus = async (providerRefundId: string, status
  * retried; retries first look for a refund the earlier try made.
  */
 export const runRefundJob = async (now = new Date()) => {
+    if (!bookingPaymentsOn()) return { retried: 0, checked: 0 };
     const due = await Refund.find({ status: { $in: ['pending', 'failed'] }, nextAttemptAt: { $ne: null, $lte: now } }, { _id: 1 }).lean();
     const orphaned = await Refund.find({ status: 'pending', createdAt: { $lte: new Date(now.getTime() - 10 * 60_000) } }, { _id: 1 }).lean();
     for (const r of [...due, ...orphaned]) await processRefund(r._id, now);

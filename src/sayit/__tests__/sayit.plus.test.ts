@@ -79,7 +79,8 @@ const conversation = async (handle: string) => {
 
 /** Pays for the latest checkout as Flutterwave would report it. */
 const payLatest = async (over: Record<string, unknown> = {}) => {
-    const pay = await SayItPayment.findOne().sort({ _id: -1 });
+    // The order from the most recent checkout sent to Flutterwave.
+    const pay = await SayItPayment.findOne({ txRef: flw.posted.at(-1)?.tx_ref });
     flw.tx = { id: 555001, tx_ref: pay!.txRef, status: 'successful', amount: pay!.amount, currency: 'NGN', ...over };
     return verifyPayment({ transactionId: String(flw.tx.id), txRef: pay!.txRef });
 };
@@ -276,7 +277,7 @@ describe('the shared Flutterwave webhook URL', () => {
         const { flutterwaveWebhook } = await import('Controllers/Bookings/flutterwaveBookingController');
         const ada = await recipient();
         await plusCheckout(ada.userId, 'plus7');
-        const pay = (await SayItPayment.findOne().sort({ _id: -1 }))!;
+        const pay = (await SayItPayment.findOne({ txRef: flw.posted.at(-1)?.tx_ref }))!;
         const body = { event: 'charge.completed', data: { id: 4242, tx_ref: pay.txRef, status: 'successful', amount: 500, currency: 'NGN' } };
         flw.tx = body.data;
         const call = async (hash: string) => {
