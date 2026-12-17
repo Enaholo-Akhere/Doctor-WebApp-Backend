@@ -47,7 +47,7 @@ export const SAYIT = {
     /** On the send page: senders are told before they send. Stored per message as consent. */
     areaNoticeText: 'People with Say It Plus may see your approximate state. Never your exact location.',
     prompts: [
-        'What you admire about me',
+        'Something you admire about me',
         'A memory with me you will never forget',
         'What I do that makes you smile',
         'Words of encouragement for me',
