@@ -7,6 +7,7 @@ import { winston_logger } from '@utils/logger';
 import Booking from 'models/BookingSchema';
 import { flutterwavePaymentFacts } from 'Services/paymentFacts';
 import { patientPaidUsdCents } from 'Services/pricingService';
+import { handleWebhook as handleSayItWebhook } from 'sayit/sayit.pay';
 
 export const flutterInitialPayment = async (req: Request, res: Response, next: NextFunction) => {
     const { start, timezone, policyVersion } = req.body ?? {};
@@ -79,6 +80,14 @@ export const flutterwaveWebhook = async (req: Request, res: Response) => {
         // Flutterwave sends either { status, txRef } or { event, data: { status, tx_ref } }.
         const status = payload?.data?.status ?? payload?.status;
         const txRef = payload?.data?.tx_ref ?? payload?.txRef ?? payload?.tx_ref;
+
+        // Flutterwave allows one webhook URL per account, so Say It payments
+        // arrive here too. They are re-verified with Flutterwave there.
+        if (String(txRef ?? '').startsWith('sayit-')) {
+            await handleSayItWebhook(String(signature), payload);
+            res.status(200).end();
+            return;
+        }
 
         if (status === 'successful' && txRef) {
             const pending = await Booking.findOne({ sessionId: txRef }).lean();

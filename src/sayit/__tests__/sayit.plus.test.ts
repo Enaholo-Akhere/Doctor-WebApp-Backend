@@ -269,3 +269,27 @@ describe('invite reward', () => {
         expect((await getMe(teen.userId)).plus.active).toBe(false);
     });
 });
+
+describe('the shared Flutterwave webhook URL', () => {
+    // Flutterwave allows one webhook URL per account; it points at the booking webhook.
+    it('passes Say It payments from the booking webhook to Say It', async () => {
+        const { flutterwaveWebhook } = await import('Controllers/Bookings/flutterwaveBookingController');
+        const ada = await recipient();
+        await plusCheckout(ada.userId, 'plus7');
+        const pay = (await SayItPayment.findOne().sort({ _id: -1 }))!;
+        const body = { event: 'charge.completed', data: { id: 4242, tx_ref: pay.txRef, status: 'successful', amount: 500, currency: 'NGN' } };
+        flw.tx = body.data;
+        const call = async (hash: string) => {
+            const res: any = { code: 0, status(c: number) { this.code = c; return this; }, end() { return this; } };
+            await flutterwaveWebhook({ headers: { 'verif-hash': hash }, body } as any, res);
+            return res.code;
+        };
+
+        expect(await call('wrong')).toBe(401);
+        expect((await getMe(ada.userId)).plus.active).toBe(false);
+        expect(await call('whsec-test')).toBe(200);
+        expect((await getMe(ada.userId)).plus.active).toBe(true);
+        // Flutterwave retries are harmless.
+        expect(await call('whsec-test')).toBe(200);
+    });
+});
