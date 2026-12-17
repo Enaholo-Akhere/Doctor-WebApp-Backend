@@ -112,6 +112,10 @@ const PaymentSchema = new mongoose.Schema(
         /** Flutterwave's transaction id: each one can pay for one thing only. */
         flwId: { type: String, unique: true, sparse: true },
         paidAt: { type: Date },
+        /** Flutterwave's fee on this payment, in naira, from its verify response. Missing on older payments. */
+        fee: { type: Number },
+        /** What Flutterwave settles to us (amount minus the fee we bear). */
+        settled: { type: Number },
         /** Approximate area the checkout came from (state + country), for admin analytics. Never the IP. */
         area: { state: { type: String }, country: { type: String } },
     },

@@ -98,7 +98,35 @@ const fulfil = async (pay: InstanceType<typeof SayItPayment>) => {
     await Subscriber.updateOne({ email: p.email }, { $addToSet: { tags: 'say-it-plus' } }).catch(() => undefined);
 };
 
-type FlwTx = { id: number | string; tx_ref: string; status: string; amount: number; currency: string };
+type FlwTx = {
+    id: number | string;
+    tx_ref: string;
+    status: string;
+    amount: number;
+    currency: string;
+    app_fee?: number | string;
+    charged_amount?: number | string;
+    amount_settled?: number | string;
+};
+
+/**
+ * The fee we bear and what reaches us. `amount_settled` is the truth when
+ * present (it is 0 fee when the customer was charged the fee on top);
+ * otherwise `app_fee`. Nothing usable: leave it to the estimate.
+ */
+export const feeFrom = (tx: FlwTx, price: number): { fee?: number; settled?: number } => {
+    const round = (n: number) => Math.round(n * 100) / 100;
+    const settled = Number(tx.amount_settled);
+    if (tx.amount_settled != null && Number.isFinite(settled) && settled > 0) {
+        return { fee: round(Math.max(0, price - settled)), settled: round(Math.min(settled, price)) };
+    }
+    const fee = Number(tx.app_fee);
+    const charged = Number(tx.charged_amount);
+    if (tx.app_fee == null || !Number.isFinite(fee) || fee < 0) return {};
+    // Fee added on top of the price: the customer paid it, not us.
+    if (Number.isFinite(charged) && charged >= price + fee) return { fee: 0, settled: price };
+    return { fee: round(fee), settled: round(Math.max(0, price - fee)) };
+};
 
 /**
  * Confirms a payment with Flutterwave and applies it, exactly once. Checks the
@@ -138,7 +166,7 @@ export const verifyPayment = async ({ transactionId, txRef }: { transactionId: s
     try {
         claimed = await SayItPayment.findOneAndUpdate(
             { _id: pay._id, status: { $ne: 'paid' } },
-            { status: 'paid', flwId: String(tx!.id), paidAt: new Date() },
+            { status: 'paid', flwId: String(tx!.id), paidAt: new Date(), ...feeFrom(tx!, pay.amount) },
             { new: true },
         );
     } catch (e: any) {
@@ -195,6 +223,9 @@ export const listPayments = async ({ page = 1 }: { page?: number }) => {
             // Plus buyers are named by their link; unlocks stay anonymous.
             buyer: r.profile ? `@${handleOf.get(String(r.profile)) ?? 'deleted'}` : 'Anonymous sender',
             area: areaText(r.area),
+            fee: r.fee ?? estimatedFee(r.amount),
+            feeEstimated: r.fee == null,
+            net: money(r.amount - (r.fee ?? estimatedFee(r.amount))),
             paidAt: r.paidAt,
         })),
         totals: {
@@ -229,17 +260,45 @@ type Sums = Record<SayItProduct, { count: number; amount: number }>;
 const emptySums = (): Sums => Object.fromEntries(PRODUCTS.map((k) => [k, { count: 0, amount: 0 }])) as Sums;
 
 /** Paid totals per product between two times (to is exclusive). */
+/** Flutterwave's fee on a payment: the recorded one, or an estimate for older payments. */
+const estimatedFee = (amount: number) =>
+    Math.min(Math.round(amount * SAYIT.gatewayFee.percent()) / 100, SAYIT.gatewayFee.cap);
+const feeExpr = () => ({
+    $ifNull: [
+        '$fee',
+        { $min: [{ $divide: [{ $round: [{ $multiply: ['$amount', SAYIT.gatewayFee.percent()] }, 0] }, 100] }, SAYIT.gatewayFee.cap] },
+    ],
+});
+const money = (n: number) => Math.round(n * 100) / 100;
+
 const sumsBetween = async (from?: Date, to?: Date) => {
     const paidAt: Record<string, Date> = {};
     if (from) paidAt.$gte = from;
     if (to) paidAt.$lt = to;
     const rows = await SayItPayment.aggregate([
         { $match: { status: 'paid', ...(from || to ? { paidAt } : {}) } },
-        { $group: { _id: '$product', count: { $sum: 1 }, amount: { $sum: '$amount' } } },
+        {
+            $group: {
+                _id: '$product',
+                count: { $sum: 1 },
+                amount: { $sum: '$amount' },
+                fees: { $sum: feeExpr() },
+                estimated: { $sum: { $cond: [{ $eq: [{ $type: '$fee' }, 'missing'] }, 1, 0] } },
+            },
+        },
     ]);
     const sums = emptySums();
     for (const r of rows) if (sums[r._id as SayItProduct]) sums[r._id as SayItProduct] = { count: r.count, amount: r.amount };
-    return { gross: rows.reduce((n, r) => n + r.amount, 0), count: rows.reduce((n, r) => n + r.count, 0), byProduct: sums };
+    const gross = rows.reduce((n, r) => n + r.amount, 0);
+    const fees = money(rows.reduce((n, r) => n + r.fees, 0));
+    return {
+        gross,
+        fees,
+        net: money(gross - fees),
+        estimated: rows.reduce((n, r) => n + r.estimated, 0),
+        count: rows.reduce((n, r) => n + r.count, 0),
+        byProduct: sums,
+    };
 };
 
 /**
@@ -260,7 +319,14 @@ export const paymentAnalytics = async (now = new Date()) => {
         sumsBetween(sixMonths),
         SayItPayment.aggregate([
             { $match: { status: 'paid', paidAt: { $gte: sixMonths } } },
-            { $group: { _id: { month: { $dateToString: { format: '%Y-%m', date: '$paidAt', timezone: TZ } }, product: '$product' }, count: { $sum: 1 }, amount: { $sum: '$amount' } } },
+            {
+                $group: {
+                    _id: { month: { $dateToString: { format: '%Y-%m', date: '$paidAt', timezone: TZ } }, product: '$product' },
+                    count: { $sum: 1 },
+                    amount: { $sum: '$amount' },
+                    fees: { $sum: feeExpr() },
+                },
+            },
         ]),
         SayItPayment.aggregate([
             { $match: { status: 'paid', 'area.country': { $exists: true } } },
@@ -291,8 +357,14 @@ export const paymentAnalytics = async (now = new Date()) => {
     const months = Array.from({ length: 6 }, (_, i) => monthKey(monthStart(now, 5 - i)));
     const monthly = months.map((m) => {
         const byProduct = emptySums();
-        for (const r of series) if (r._id.month === m && byProduct[r._id.product as SayItProduct]) byProduct[r._id.product as SayItProduct] = { count: r.count, amount: r.amount };
-        return { month: m, gross: PRODUCTS.reduce((n, k) => n + byProduct[k].amount, 0), byProduct };
+        let fees = 0;
+        for (const r of series) {
+            if (r._id.month !== m || !byProduct[r._id.product as SayItProduct]) continue;
+            byProduct[r._id.product as SayItProduct] = { count: r.count, amount: r.amount };
+            fees += r.fees;
+        }
+        const gross = PRODUCTS.reduce((n, k) => n + byProduct[k].amount, 0);
+        return { month: m, gross, fees: money(fees), net: money(gross - fees), byProduct };
     });
 
     const started = (product: string) => checkouts.filter((c) => c._id.product === product).reduce((n, c) => n + c.n, 0);
@@ -309,6 +381,18 @@ export const paymentAnalytics = async (now = new Date()) => {
             lastMonthSoFar: prevSoFar.gross,
             changeVsLastMonth: prevSoFar.gross > 0 ? pct(month.gross - prevSoFar.gross, prevSoFar.gross) : null,
             sixMonths: six.gross,
+        },
+        /** After Flutterwave's fees. */
+        net: { lifetime: lifetime.net, thisMonth: month.net, sixMonths: six.net },
+        fees: {
+            lifetime: lifetime.fees,
+            thisMonth: month.fees,
+            sixMonths: six.fees,
+            /** Share of gross that went to fees, lifetime. */
+            rate: lifetime.gross > 0 ? Math.round((lifetime.fees / lifetime.gross) * 1000) / 10 : null,
+            /** Payments from before fees were recorded, whose fee is estimated. */
+            estimatedPayments: lifetime.estimated,
+            estimateRate: SAYIT.gatewayFee.percent(),
         },
         periods: { thisMonth: month.byProduct, sixMonths: six.byProduct, lifetime: lifetime.byProduct },
         monthly,

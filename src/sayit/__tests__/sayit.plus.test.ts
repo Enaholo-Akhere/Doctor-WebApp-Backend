@@ -357,5 +357,37 @@ describe('revenue analytics', () => {
         expect(r.insights).toMatchObject({ chatsAtFreeLimit: 1, chatsUnlocked: 1, unlockRate: 100, receivers: 1 });
         expect(r.gross.lifetime).toBe(0);
         expect(r.monthly).toHaveLength(6);
+        expect(r.net.lifetime).toBe(0);
+        expect(r.fees.rate).toBeNull();
+    });
+
+    it('records Flutterwave’s real fee on each payment, and works out net revenue', async () => {
+        const ada = await recipient();
+        // Settled amount given: the fee is what didn't reach us.
+        await plusCheckout(ada.userId, 'plus30');
+        await payLatest({ id: 9001, app_fee: 32.25, amount_settled: 1467.75 });
+        // Only the fee given.
+        await plusCheckout(ada.userId, 'plus7');
+        await payLatest({ id: 9002, app_fee: 10.75 });
+        // The customer was charged the fee on top: it cost us nothing.
+        await plusCheckout(ada.userId, 'plus7');
+        await payLatest({ id: 9003, app_fee: 10.75, charged_amount: 510.75 });
+        // An older payment, from before fees were recorded: estimated at 2.15%.
+        await SayItPayment.create({ product: 'unlock', amount: 200, currency: 'NGN', txRef: 'sayit-old-xxxx', status: 'paid', paidAt: new Date() });
+
+        const stored = await SayItPayment.find({ flwId: { $in: ['9001', '9002', '9003'] } }).sort({ flwId: 1 }).lean();
+        expect(stored.map((p) => [p.fee, p.settled])).toEqual([[32.25, 1467.75], [10.75, 489.25], [0, 500]]);
+
+        const r = await paymentAnalytics();
+        const fees = 32.25 + 10.75 + 0 + 4.3;
+        expect(r.gross.lifetime).toBe(2700);
+        expect(r.fees).toMatchObject({ lifetime: fees, thisMonth: fees, estimatedPayments: 1, estimateRate: 2.15 });
+        expect(r.net).toMatchObject({ lifetime: 2700 - fees, thisMonth: 2700 - fees, sixMonths: 2700 - fees });
+        expect(r.fees.rate).toBe(1.8); // 47.30 of 2,700
+        expect(r.monthly[5]).toMatchObject({ gross: 2700, fees, net: 2700 - fees });
+
+        const list = (await listPayments({})).payments;
+        expect(list.find((p) => p.product === 'unlock')).toMatchObject({ fee: 4.3, feeEstimated: true, net: 195.7 });
+        expect(list.find((p) => p.product === 'plus30')).toMatchObject({ fee: 32.25, feeEstimated: false, net: 1467.75 });
     });
 });

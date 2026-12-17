@@ -41,6 +41,18 @@ export const SAYIT = {
         unlock: { label: 'Unlock this chat', amount: 200, days: 0 },
     },
     currency: 'NGN',
+    /**
+     * Flutterwave's fee, used only for payments made before the real fee was
+     * recorded: 2% local fee plus 7.5% VAT on it, capped. Override with
+     * SAYIT_FLW_FEE_PERCENT if your rate differs.
+     */
+    gatewayFee: {
+        percent: () => {
+            const v = Number(process.env.SAYIT_FLW_FEE_PERCENT);
+            return Number.isFinite(v) && v >= 0 && v < 50 ? v : 2.15;
+        },
+        cap: 2000,
+    },
     /** Friends who create their own link from yours to earn free Plus, and how many days. */
     invitesForReward: 3,
     inviteRewardDays: 7,
