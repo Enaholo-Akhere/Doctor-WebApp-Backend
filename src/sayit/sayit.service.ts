@@ -54,6 +54,13 @@ type ThreadLike = {
 };
 
 /** "≈ Lagos, Nigeria": Plus owners (18+) only, and only for messages sent after the notice. */
+/** "Lagos, Nigeria", or just the country. */
+export const areaText = (a?: { state?: string | null; country?: string | null } | null) => {
+    if (!a?.country) return null;
+    const country = countryName(a.country);
+    return a.state ? `${a.state}, ${country}` : country;
+};
+
 export const areaLabel = (t: ThreadLike, owner: Owner) => {
     const a = t.senderArea;
     if (!a?.country || !plusActive(owner) || !isAdult(owner)) return null;

@@ -59,4 +59,5 @@ export const adminSayItRoutes = express.Router();
 adminSayItRoutes.use(sanitizedUser, restrict(['admin']));
 adminSayItRoutes.get('/reports', validate(v.listReportsSchema), asyncHandler(c.listReports));
 adminSayItRoutes.get('/payments', validate(v.listPaymentsSchema), asyncHandler(c.listPayments));
+adminSayItRoutes.get('/analytics', asyncHandler(c.paymentAnalytics));
 adminSayItRoutes.post('/reports/:id', validate(v.actOnReportSchema), asyncHandler(c.actOnReport));

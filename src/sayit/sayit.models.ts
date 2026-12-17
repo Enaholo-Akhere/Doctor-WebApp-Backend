@@ -112,10 +112,13 @@ const PaymentSchema = new mongoose.Schema(
         /** Flutterwave's transaction id: each one can pay for one thing only. */
         flwId: { type: String, unique: true, sparse: true },
         paidAt: { type: Date },
+        /** Approximate area the checkout came from (state + country), for admin analytics. Never the IP. */
+        area: { state: { type: String }, country: { type: String } },
     },
     { timestamps: true },
 );
 PaymentSchema.index({ status: 1, paidAt: -1 });
+PaymentSchema.index({ status: 1, product: 1, paidAt: -1 });
 
 /** Someone created their own link from a friend's send page. */
 const InviteSchema = new mongoose.Schema(

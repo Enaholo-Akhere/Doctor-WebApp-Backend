@@ -5,8 +5,8 @@ import { appError } from '@utils/appError';
 import { winston_logger } from '@utils/logger';
 import { SAYIT, type SayItProduct } from 'config/sayit';
 import Subscriber from 'marketing/subscriber.model';
-import { SayItPayment, SayItProfile, SayItThread } from './sayit.models';
-import { isAdult, plusActive } from './sayit.service';
+import { SayItMessage, SayItPayment, SayItProfile, SayItThread } from './sayit.models';
+import { areaOf, areaText, isAdult, plusActive } from './sayit.service';
 
 /**
  * Say It Plus passes and chat unlocks, through Flutterwave's hosted checkout
@@ -31,6 +31,7 @@ const startCheckout = async (input: {
     name?: string;
     profile?: mongoose.Types.ObjectId;
     thread?: mongoose.Types.ObjectId;
+    ip?: string;
 }) => {
     const item = SAYIT.products[input.product];
     const txRef = `sayit-${input.product}-${crypto.randomBytes(9).toString('base64url')}`;
@@ -42,6 +43,8 @@ const startCheckout = async (input: {
         amount: item.amount,
         currency: SAYIT.currency,
         txRef,
+        // Only the approximate area is kept, never the IP.
+        area: areaOf(input.ip),
     });
     const res = await axios.post(
         `${FLW}/payments`,
@@ -62,21 +65,21 @@ const startCheckout = async (input: {
 };
 
 /** Plus for the signed-in owner. 18+ only. */
-export const plusCheckout = async (userId: string, plan: 'plus7' | 'plus30') => {
+export const plusCheckout = async (userId: string, plan: 'plus7' | 'plus30', ip?: string) => {
     const p = await SayItProfile.findOne({ user: userId });
     if (!p) throw appError({ message: 'Sign in with Google to get your Say It link', statusCode: 404 });
     if (!isAdult(p)) {
         throw appError({ message: `Say It Plus is for people aged ${SAYIT.adultAge} and over.`, statusCode: 403, extras: { reason: 'too-young' } });
     }
-    return startCheckout({ product: plan, email: p.email, name: p.displayName, profile: p._id });
+    return startCheckout({ product: plan, email: p.email, name: p.displayName, profile: p._id, ip });
 };
 
 /** A sender unlocks one conversation. They have no account: the email is for the receipt only. */
-export const unlockCheckout = async (key: string, email: string) => {
+export const unlockCheckout = async (key: string, email: string, ip?: string) => {
     const t = await SayItThread.findOne({ keyHash: hashKey(key) });
     if (!t || t.status !== 'open' || t.blocked) throw appError({ message: 'Conversation not found', statusCode: 404 });
     if (t.unlocked || !t.limited) throw appError({ message: 'This chat is already unlimited.', statusCode: 409 });
-    return startCheckout({ product: 'unlock', email, thread: t._id });
+    return startCheckout({ product: 'unlock', email, thread: t._id, ip });
 };
 
 /** What a successful payment buys. Runs once per payment (see verifyPayment). */
@@ -191,6 +194,7 @@ export const listPayments = async ({ page = 1 }: { page?: number }) => {
             currency: r.currency,
             // Plus buyers are named by their link; unlocks stay anonymous.
             buyer: r.profile ? `@${handleOf.get(String(r.profile)) ?? 'deleted'}` : 'Anonymous sender',
+            area: areaText(r.area),
             paidAt: r.paidAt,
         })),
         totals: {
@@ -202,6 +206,128 @@ export const listPayments = async ({ page = 1 }: { page?: number }) => {
         total,
         page,
         pages: Math.max(1, Math.ceil(total / limit)),
+    };
+};
+
+// ── Admin analytics ─────────────────────────────────────────────────────
+
+/** Months are counted in Nigerian time (WAT, UTC+1 all year). */
+const TZ = 'Africa/Lagos';
+const WAT_MS = 3_600_000;
+const monthStart = (d: Date, back = 0) => {
+    const w = new Date(d.getTime() + WAT_MS);
+    return new Date(Date.UTC(w.getUTCFullYear(), w.getUTCMonth() - back, 1) - WAT_MS);
+};
+const monthKey = (d: Date) => {
+    const w = new Date(d.getTime() + WAT_MS);
+    return `${w.getUTCFullYear()}-${String(w.getUTCMonth() + 1).padStart(2, '0')}`;
+};
+const pct = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 1000) / 10 : null);
+const PRODUCTS = Object.keys(SAYIT.products) as SayItProduct[];
+
+type Sums = Record<SayItProduct, { count: number; amount: number }>;
+const emptySums = (): Sums => Object.fromEntries(PRODUCTS.map((k) => [k, { count: 0, amount: 0 }])) as Sums;
+
+/** Paid totals per product between two times (to is exclusive). */
+const sumsBetween = async (from?: Date, to?: Date) => {
+    const paidAt: Record<string, Date> = {};
+    if (from) paidAt.$gte = from;
+    if (to) paidAt.$lt = to;
+    const rows = await SayItPayment.aggregate([
+        { $match: { status: 'paid', ...(from || to ? { paidAt } : {}) } },
+        { $group: { _id: '$product', count: { $sum: 1 }, amount: { $sum: '$amount' } } },
+    ]);
+    const sums = emptySums();
+    for (const r of rows) if (sums[r._id as SayItProduct]) sums[r._id as SayItProduct] = { count: r.count, amount: r.amount };
+    return { gross: rows.reduce((n, r) => n + r.amount, 0), count: rows.reduce((n, r) => n + r.count, 0), byProduct: sums };
+};
+
+/**
+ * Admin: Say It's money in one call. Gross amounts (before Flutterwave's fees),
+ * in naira; months in Nigerian time.
+ */
+export const paymentAnalytics = async (now = new Date()) => {
+    const thisMonth = monthStart(now);
+    const lastMonth = monthStart(now, 1);
+    const sixMonths = monthStart(now, 5);
+    // Last month up to the same point, so a half-finished month compares fairly.
+    const lastMonthSoFar = new Date(Math.min(lastMonth.getTime() + (now.getTime() - thisMonth.getTime()), thisMonth.getTime()));
+
+    const [lifetime, month, prevSoFar, six, series, areas, checkouts, plusBuyers, activePlus, receivers, limitHits, unlockedChats] = await Promise.all([
+        sumsBetween(),
+        sumsBetween(thisMonth),
+        sumsBetween(lastMonth, lastMonthSoFar),
+        sumsBetween(sixMonths),
+        SayItPayment.aggregate([
+            { $match: { status: 'paid', paidAt: { $gte: sixMonths } } },
+            { $group: { _id: { month: { $dateToString: { format: '%Y-%m', date: '$paidAt', timezone: TZ } }, product: '$product' }, count: { $sum: 1 }, amount: { $sum: '$amount' } } },
+        ]),
+        SayItPayment.aggregate([
+            { $match: { status: 'paid', 'area.country': { $exists: true } } },
+            { $group: { _id: { state: '$area.state', country: '$area.country' }, count: { $sum: 1 }, amount: { $sum: '$amount' } } },
+            { $sort: { amount: -1, count: -1 } },
+            { $limit: 8 },
+        ]),
+        SayItPayment.aggregate([{ $group: { _id: { product: '$product', paid: { $eq: ['$status', 'paid'] } }, n: { $sum: 1 } } }]),
+        SayItPayment.aggregate([
+            { $match: { status: 'paid', product: { $in: ['plus7', 'plus30'] } } },
+            { $group: { _id: '$profile', n: { $sum: 1 }, amount: { $sum: '$amount' } } },
+        ]),
+        SayItProfile.countDocuments({ plusUntil: { $gt: now } }),
+        SayItThread.distinct('owner').then((o) => o.length),
+        // Chats where one side used up its free messages.
+        SayItMessage.aggregate([
+            { $lookup: { from: SayItThread.collection.name, localField: 'thread', foreignField: '_id', as: 't' } },
+            { $match: { 't.limited': true } },
+            { $group: { _id: { thread: '$thread', from: '$from' }, n: { $sum: 1 } } },
+            { $match: { n: { $gte: SAYIT.freeMessagesPerSide } } },
+            { $group: { _id: '$_id.thread' } },
+            { $count: 'n' },
+        ]).then((r) => r[0]?.n ?? 0),
+        SayItThread.countDocuments({ unlocked: true }),
+    ]);
+
+    // Six months, oldest first, every month present even with no sales.
+    const months = Array.from({ length: 6 }, (_, i) => monthKey(monthStart(now, 5 - i)));
+    const monthly = months.map((m) => {
+        const byProduct = emptySums();
+        for (const r of series) if (r._id.month === m && byProduct[r._id.product as SayItProduct]) byProduct[r._id.product as SayItProduct] = { count: r.count, amount: r.amount };
+        return { month: m, gross: PRODUCTS.reduce((n, k) => n + byProduct[k].amount, 0), byProduct };
+    });
+
+    const started = (product: string) => checkouts.filter((c) => c._id.product === product).reduce((n, c) => n + c.n, 0);
+    const paid = (product: string) => checkouts.find((c) => c._id.product === product && c._id.paid)?.n ?? 0;
+    const completion = (list: string[]) => pct(list.reduce((n, p) => n + paid(p), 0), list.reduce((n, p) => n + started(p), 0));
+    const payingPlus = plusBuyers.length;
+
+    return {
+        currency: SAYIT.currency,
+        products: PRODUCTS.map((id) => ({ id, label: SAYIT.products[id].label, price: SAYIT.products[id].amount })),
+        gross: {
+            lifetime: lifetime.gross,
+            thisMonth: month.gross,
+            lastMonthSoFar: prevSoFar.gross,
+            changeVsLastMonth: prevSoFar.gross > 0 ? pct(month.gross - prevSoFar.gross, prevSoFar.gross) : null,
+            sixMonths: six.gross,
+        },
+        periods: { thisMonth: month.byProduct, sixMonths: six.byProduct, lifetime: lifetime.byProduct },
+        monthly,
+        topAreas: areas.map((a) => ({ area: areaText(a._id) ?? 'Unknown', count: a.count, amount: a.amount })),
+        insights: {
+            activePlus,
+            checkoutCompletion: { plus: completion(['plus7', 'plus30']), unlock: completion(['unlock']) },
+            plusBuyers: payingPlus,
+            repeatPlusBuyers: plusBuyers.filter((b) => b.n > 1).length,
+            repeatRate: pct(plusBuyers.filter((b) => b.n > 1).length, payingPlus),
+            plusConversion: pct(activePlus, receivers),
+            receivers,
+            averagePerPlusBuyer: payingPlus ? Math.round(plusBuyers.reduce((n, b) => n + b.amount, 0) / payingPlus) : 0,
+            thirtyDayShare: pct(lifetime.byProduct.plus30.count, lifetime.byProduct.plus7.count + lifetime.byProduct.plus30.count),
+            chatsAtFreeLimit: limitHits,
+            chatsUnlocked: unlockedChats,
+            unlockRate: pct(unlockedChats, limitHits),
+        },
+        generatedAt: now,
     };
 };
 

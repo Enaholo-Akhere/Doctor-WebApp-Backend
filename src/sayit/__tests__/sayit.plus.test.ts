@@ -44,7 +44,7 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 import Subscriber from 'marketing/subscriber.model';
 import { SayItInvite, SayItMessage, SayItPayment, SayItProfile, SayItThread } from 'sayit/sayit.models';
 import { getMe, inbox, ownerReply, ownerThread, pinThread, sayItSignIn, senderReply, senderThread, sendMessage } from 'sayit/sayit.service';
-import { handleWebhook, listPayments, plusCheckout, unlockCheckout, verifyPayment } from 'sayit/sayit.pay';
+import { handleWebhook, listPayments, paymentAnalytics, plusCheckout, unlockCheckout, verifyPayment } from 'sayit/sayit.pay';
 
 let mongo: MongoMemoryServer;
 beforeAll(async () => {
@@ -292,5 +292,68 @@ describe('the shared Flutterwave webhook URL', () => {
         expect((await getMe(ada.userId)).plus.active).toBe(true);
         // Flutterwave retries are harmless.
         expect(await call('whsec-test')).toBe(200);
+    });
+});
+
+describe('revenue analytics', () => {
+    it('stores only the approximate area of a checkout, and shows it in the payments list', async () => {
+        const ada = await recipient();
+        await plusCheckout(ada.userId, 'plus7', '197.210.54.12');
+        const pay = (await SayItPayment.findOne({ txRef: flw.posted.at(-1)?.tx_ref }).lean())!;
+        expect(pay.area).toMatchObject({ state: 'Rivers', country: 'NG' });
+        expect(JSON.stringify(pay)).not.toContain('197.210');
+        await payLatest();
+        expect((await listPayments({})).payments[0].area).toBe('Rivers, Nigeria');
+    });
+
+    it('adds up lifetime, this month (vs the same days last month), six months, and the 500 vs 1,500 split', async () => {
+        for (const e of ['a@x.com', 'b@x.com', 'c@x.com']) await recipient(e);
+        // 20 March 2027, 12:00 in Lagos.
+        const now = new Date('2027-03-20T11:00:00.000Z');
+        const at = (iso: string) => new Date(iso);
+        let n = 0;
+        const sale = (product: string, profile: unknown, paidAt: Date, area?: object, status = 'paid') =>
+            SayItPayment.create({ product, profile, amount: ({ plus7: 500, plus30: 1500, unlock: 200 } as any)[product], currency: 'NGN', txRef: `sayit-t-${++n}xxxx`, status, paidAt, area });
+        const pa = (await SayItProfile.findOne({ email: 'a@x.com' }))!._id;
+        const pb = (await SayItProfile.findOne({ email: 'b@x.com' }))!._id;
+        const pc = (await SayItProfile.findOne({ email: 'c@x.com' }))!._id;
+        const lagos = { state: 'Lagos', country: 'NG' };
+        await Promise.all([
+            sale('plus7', pa, at('2027-03-05T10:00:00Z'), lagos), // this month
+            sale('plus30', pb, at('2027-03-10T10:00:00Z'), lagos), // this month
+            sale('unlock', null, at('2027-03-31T22:59:00Z')), // still March in Lagos, but after "now": counts in the month, not the comparison
+            sale('plus7', pa, at('2027-02-10T10:00:00Z'), { state: 'Rivers', country: 'NG' }), // last month, before day 20
+            sale('plus7', pc, at('2027-02-25T10:00:00Z')), // last month, after day 20
+            sale('plus30', pc, at('2026-09-15T10:00:00Z')), // more than six months ago
+            // 1 March 00:30 in Lagos is still 28 Feb in UTC: it belongs to March.
+            sale('plus7', pb, at('2027-02-28T23:30:00Z')),
+            sale('plus7', pb, at('2027-03-01T00:00:00Z'), undefined, 'pending'), // never paid
+        ]);
+
+        const r = await paymentAnalytics(now);
+        expect(r.gross).toMatchObject({ lifetime: 500 + 1500 + 200 + 500 + 500 + 1500 + 500, thisMonth: 500 + 1500 + 200 + 500, sixMonths: 500 + 1500 + 200 + 500 + 500 + 500, lastMonthSoFar: 500 });
+        expect(r.gross.changeVsLastMonth).toBe(440);
+        expect(r.monthly.map((m) => m.month)).toEqual(['2026-10', '2026-11', '2026-12', '2027-01', '2027-02', '2027-03']);
+        expect(r.monthly.map((m) => m.gross)).toEqual([0, 0, 0, 0, 1000, 2700]);
+        expect(r.monthly[5].byProduct).toMatchObject({ plus7: { count: 2, amount: 1000 }, plus30: { count: 1, amount: 1500 }, unlock: { count: 1, amount: 200 } });
+        expect(r.periods.lifetime).toMatchObject({ plus7: { count: 4 }, plus30: { count: 2 } });
+        expect(r.insights.thirtyDayShare).toBe(33.3);
+        // a, b and c bought Plus; a and b more than once (c twice too).
+        expect(r.insights).toMatchObject({ plusBuyers: 3, repeatPlusBuyers: 3, repeatRate: 100 });
+        // 7 paid of 8 checkouts for Plus.
+        expect(r.insights.checkoutCompletion.plus).toBe(85.7);
+        expect(r.topAreas[0]).toMatchObject({ area: 'Lagos, Nigeria', count: 2, amount: 2000 });
+    });
+
+    it('counts chats that used up their free messages and how many were unlocked', async () => {
+        const ada = await recipient();
+        const one = await conversation(ada.profile.handle);
+        await senderReply({ key: one.key, text: 'Second one', ip: LAGOS_IP });
+        await conversation(ada.profile.handle);
+        await SayItThread.updateOne({ _id: one.id }, { unlocked: true });
+        const r = await paymentAnalytics();
+        expect(r.insights).toMatchObject({ chatsAtFreeLimit: 1, chatsUnlocked: 1, unlockRate: 100, receivers: 1 });
+        expect(r.gross.lifetime).toBe(0);
+        expect(r.monthly).toHaveLength(6);
     });
 });

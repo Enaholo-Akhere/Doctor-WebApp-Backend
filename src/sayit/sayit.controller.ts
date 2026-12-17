@@ -51,8 +51,8 @@ export const prices = async (_req: Request, res: Response) => {
     res.set('Cache-Control', 'public, max-age=300');
     ok(res, pay.prices());
 };
-export const plusCheckout = async (req: Request, res: Response) => ok(res, await pay.plusCheckout(me(res), req.body.plan), 201);
-export const unlockCheckout = async (req: Request, res: Response) => ok(res, await pay.unlockCheckout(req.params.key, req.body.email), 201);
+export const plusCheckout = async (req: Request, res: Response) => ok(res, await pay.plusCheckout(me(res), req.body.plan, clientIp(req)), 201);
+export const unlockCheckout = async (req: Request, res: Response) => ok(res, await pay.unlockCheckout(req.params.key, req.body.email, clientIp(req)), 201);
 export const verifyPayment = async (req: Request, res: Response) => {
     res.set('Cache-Control', 'no-store');
     ok(res, await pay.verifyPayment({ transactionId: String(req.query.transaction_id), txRef: String(req.query.tx_ref) }));
@@ -60,6 +60,10 @@ export const verifyPayment = async (req: Request, res: Response) => {
 /** Flutterwave expects a quick 200 for anything it may not retry. */
 export const webhook = async (req: Request, res: Response) => ok(res, await pay.handleWebhook(req.get('verif-hash'), req.body));
 export const listPayments = async (req: Request, res: Response) => ok(res, await pay.listPayments({ page: Number(req.query.page) || 1 }));
+export const paymentAnalytics = async (_req: Request, res: Response) => {
+    res.set('Cache-Control', 'no-store');
+    ok(res, await pay.paymentAnalytics());
+};
 
 export const listReports = async (req: Request, res: Response) =>
     ok(res, await s.listReports({ page: Number(req.query.page) || 1, reviewed: req.query.reviewed === 'true' }));
