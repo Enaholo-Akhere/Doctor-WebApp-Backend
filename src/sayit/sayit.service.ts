@@ -7,7 +7,7 @@ import { NG_STATES, RESERVED_HANDLES, SAYIT } from 'config/sayit';
 import { googleLoginService, verifyGoogleCredential } from 'games/playerAuth.service';
 import { captureSubscriber } from 'marketing/subscriber.service';
 import { checkMessage } from './filter';
-import { SayItBan, SayItInvite, SayItMessage, SayItProfile, SayItThread } from './sayit.models';
+import { SayItBan, SayItEvent, SayItInvite, SayItMessage, SayItPayment, SayItProfile, SayItPush, SayItThread } from './sayit.models';
 import { notifyNewMessage } from './sayit.notify';
 import { pushOwner, pushSender } from './sayit.push';
 
@@ -133,6 +133,7 @@ export const profileView = (p: InstanceType<typeof SayItProfile>) => ({
     prompt: p.prompt,
     paused: p.paused,
     emailAlerts: p.emailAlerts,
+    reminders: p.reminders !== false,
     link: `${SAYIT.clientUrl()}/${p.handle}`,
     plus: { active: plusActive(p), until: plusActive(p) ? p.plusUntil : null, canBuy: isAdult(p) },
 });
@@ -243,13 +244,62 @@ export const getMe = async (userId: string) => {
     return {
         ...profileView(p),
         unread: unread[0]?.n ?? 0,
+        // Plus: how many times their link was opened. Others only learn it exists.
+        visits: plusActive(p) ? await linkVisits(p._id) : null,
         invites: { joined, needed: SAYIT.invitesForReward, rewardDays: SAYIT.inviteRewardDays, rewarded: Boolean(p.inviteRewardAt) },
     };
 };
 
+/** Times their send page was opened in the last 7 and 30 days. */
+export const linkVisits = async (profile: mongoose.Types.ObjectId, now = new Date()) => {
+    const since = (days: number) => new Date(now.getTime() - days * 86_400_000);
+    const [week, month] = await Promise.all([
+        SayItEvent.countDocuments({ profile, type: 'view', at: { $gte: since(7) } }),
+        SayItEvent.countDocuments({ profile, type: 'view', at: { $gte: since(30) } }),
+    ]);
+    return { week, month };
+};
+
+/** They shared their link from the inbox: counts for the growth funnel and pauses share reminders. */
+export const markShared = async (userId: string, via: 'whatsapp' | 'copy' | 'card') => {
+    const p = await ownProfile(userId);
+    const now = new Date();
+    await Promise.all([SayItProfile.updateOne({ _id: p._id }, { lastSharedAt: now }), SayItEvent.create({ type: 'share', profile: p._id, via, at: now })]);
+    return { ok: true };
+};
+
+/**
+ * Deletes their Say It account: link, settings, conversations, messages,
+ * notifications and visit counts. Kept: payment records (amount and date only,
+ * for accounting) and conversations they reported that the safety team hasn't
+ * reviewed yet. Their CareConnect sign-in and health-tips emails are separate.
+ */
+export const deleteAccount = async (userId: string) => {
+    const p = await ownProfile(userId);
+    const threads = await SayItThread.find({ owner: p._id, $nor: [{ status: 'reported', reviewedAt: null }] }).select('_id').lean();
+    const ids = threads.map((t) => t._id);
+    await SayItMessage.deleteMany({ thread: { $in: ids } });
+    await SayItPush.deleteMany({ $or: [{ profile: p._id }, { thread: { $in: ids } }] });
+    await SayItThread.deleteMany({ _id: { $in: ids } });
+    await SayItInvite.deleteMany({ $or: [{ referrer: p._id }, { invitee: p._id }] });
+    await SayItEvent.deleteMany({ profile: p._id });
+    await SayItPayment.updateMany({ profile: p._id }, { $unset: { profile: '', email: '', area: '' } });
+    await SayItPayment.updateMany({ thread: { $in: ids } }, { $unset: { thread: '' } });
+    await SayItProfile.deleteOne({ _id: p._id });
+    return { deleted: true };
+};
+
+/** Notes when a side has used its last free message (for the admin growth funnel). */
+const noteOut = async (t: ThreadLike, owner: Owner, side: 'sender' | 'owner') => {
+    const l = await limitOf(t, owner);
+    if (l.unlimited || l[side] < l.max) return;
+    const field = side === 'sender' ? 'senderOutAt' : 'ownerOutAt';
+    await SayItThread.updateOne({ _id: t._id, [field]: null }, { [field]: new Date() });
+};
+
 export const updateMe = async (
     userId: string,
-    patch: { handle?: string; prompt?: string; paused?: boolean; emailAlerts?: boolean; displayName?: string },
+    patch: { handle?: string; prompt?: string; paused?: boolean; emailAlerts?: boolean; reminders?: boolean; displayName?: string },
 ) => {
     const p = await ownProfile(userId);
     if (patch.handle !== undefined) {
@@ -263,6 +313,7 @@ export const updateMe = async (
     if (patch.displayName !== undefined) p.displayName = ensureKind(patch.displayName).slice(0, 40);
     if (patch.paused !== undefined) p.paused = patch.paused;
     if (patch.emailAlerts !== undefined) p.emailAlerts = patch.emailAlerts;
+    if (patch.reminders !== undefined) p.reminders = patch.reminders;
     await p.save();
     return profileView(p);
 };
@@ -272,6 +323,7 @@ export const updateMe = async (
 export const publicProfile = async (handle: string) => {
     const p = await SayItProfile.findOne({ handle: handle.toLowerCase() });
     if (!p) throw appError({ message: "This Say It link doesn't exist", statusCode: 404 });
+    SayItEvent.create({ type: 'view', profile: p._id }).catch((e) => winston_logger.error(`sayit: visit not counted: ${e?.message}`));
     return {
         handle: p.handle,
         displayName: p.displayName,
@@ -365,6 +417,7 @@ export const senderReply = async ({ key, text, ip }: { key: string; text: string
         { _id: t._id },
         { $inc: { ownerUnread: 1 }, lastMessageAt: new Date(), lastText: clean.slice(0, 120), lastFrom: 'sender' },
     );
+    await noteOut(t, owner, 'sender');
     await notifyNewMessage(owner).catch((e) => winston_logger.error(`sayit: alert failed: ${e?.message}`));
     await pushOwner(owner._id, t._id);
     return { id: String(m._id), from: 'sender' as const, text: clean, at: m.createdAt };
@@ -429,6 +482,7 @@ export const ownerReply = async (userId: string, id: string, text: string) => {
         { _id: t._id },
         { $inc: { senderUnread: 1 }, lastMessageAt: new Date(), lastText: clean.slice(0, 120), lastFrom: 'owner' },
     );
+    await noteOut(t, p, 'owner');
     await pushSender(t._id);
     return { id: String(m._id), from: 'owner' as const, text: clean, at: m.createdAt };
 };

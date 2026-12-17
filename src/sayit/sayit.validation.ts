@@ -28,9 +28,15 @@ export const updateMeSchema = z.object({
             displayName: z.string().trim().min(1).max(40).optional(),
             paused: z.boolean().optional(),
             emailAlerts: z.boolean().optional(),
+            reminders: z.boolean().optional(),
         })
         .strict(),
 });
+
+export const sharedSchema = z.object({ body: z.object({ via: z.enum(['whatsapp', 'copy', 'card']) }) });
+/** Typed by the person, so a stray tap can't delete an account. */
+export const deleteMeSchema = z.object({ body: z.object({ confirm: z.literal('DELETE', { errorMap: () => ({ message: 'Type DELETE to confirm' }) }) }) });
+export const growthSchema = z.object({ query: z.object({ days: z.enum(['7', '30', '90', '365']).optional() }) });
 
 export const handleSchema = z.object({ params: z.object({ handle }) });
 

@@ -74,8 +74,16 @@ const deliver = async (q: Record<string, unknown>, payload: PushPayload) => {
     return results.filter(Boolean).length;
 };
 
+const unreadFor = async (ownerId: mongoose.Types.ObjectId) => {
+    const r = await SayItThread.aggregate([
+        { $match: { owner: ownerId, status: 'open' } },
+        { $group: { _id: null, n: { $sum: '$ownerUnread' } } },
+    ]);
+    return (r[0]?.n as number) ?? 0;
+};
+
 /** A new message for the link owner. */
-export const pushOwner = (ownerId: mongoose.Types.ObjectId, threadId: mongoose.Types.ObjectId) =>
+export const pushOwner = async (ownerId: mongoose.Types.ObjectId, threadId: mongoose.Types.ObjectId) =>
     deliver(
         { profile: ownerId },
         {
@@ -84,6 +92,7 @@ export const pushOwner = (ownerId: mongoose.Types.ObjectId, threadId: mongoose.T
             body: 'You have a new anonymous message.',
             tag: `sayit-${threadId}`,
             url: `/inbox?t=${threadId}`,
+            badge: await unreadFor(ownerId).catch(() => undefined),
         },
     ).catch((e) => {
         winston_logger.error(`sayit: push to owner failed: ${e?.message}`);
@@ -105,5 +114,12 @@ export const pushSender = (threadId: mongoose.Types.ObjectId) =>
         },
     ).catch((e) => {
         winston_logger.error(`sayit: push to sender failed: ${e?.message}`);
+        return 0;
+    });
+
+/** A reminder for the link owner (share your link, Plus ending). Returns the devices reached. */
+export const pushOwnerNote = (ownerId: mongoose.Types.ObjectId, note: { body: string; url: string; tag: string }) =>
+    deliver({ profile: ownerId }, { type: 'sayit', title: 'Say It 💌', ...note }).catch((e) => {
+        winston_logger.error(`sayit: reminder push failed: ${e?.message}`);
         return 0;
     });

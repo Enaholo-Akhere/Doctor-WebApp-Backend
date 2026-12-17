@@ -3,6 +3,7 @@ import { setRefreshCookie } from 'Controllers/authController';
 import * as s from './sayit.service';
 import * as pay from './sayit.pay';
 import * as push from './sayit.push';
+import { growthFunnel } from './sayit.growth';
 import { clientIp } from '@utils/clientIp';
 
 const me = (res: Response) => String(res.locals.auth.id);
@@ -22,6 +23,8 @@ export const signIn = async (req: Request, res: Response) => {
 
 export const getMe = async (_req: Request, res: Response) => ok(res, await s.getMe(me(res)));
 export const updateMe = async (req: Request, res: Response) => ok(res, await s.updateMe(me(res), req.body));
+export const deleteMe = async (_req: Request, res: Response) => ok(res, await s.deleteAccount(me(res)));
+export const shared = async (req: Request, res: Response) => ok(res, await s.markShared(me(res), req.body.via));
 
 /** Public pages may be cached briefly; they hold nothing private. */
 export const publicProfile = async (req: Request, res: Response) => {
@@ -64,6 +67,11 @@ export const listPayments = async (req: Request, res: Response) => ok(res, await
 export const paymentAnalytics = async (_req: Request, res: Response) => {
     res.set('Cache-Control', 'no-store');
     ok(res, await pay.paymentAnalytics());
+};
+
+export const growth = async (req: Request, res: Response) => {
+    res.set('Cache-Control', 'no-store');
+    ok(res, await growthFunnel(Number(req.query.days) || 30));
 };
 
 export const listReports = async (req: Request, res: Response) =>

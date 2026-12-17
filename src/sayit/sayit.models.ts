@@ -21,6 +21,14 @@ const ProfileSchema = new mongoose.Schema(
         plusUntil: { type: Date },
         /** When their invite reward was given (once per person). */
         inviteRewardAt: { type: Date },
+        /** Reminder pushes and emails: to share their link, and before Plus ends. */
+        reminders: { type: Boolean, default: true },
+        /** Last time they shared their link from the inbox (WhatsApp, copy or a card). */
+        lastSharedAt: { type: Date },
+        /** Last "share your link" reminder. */
+        shareNudgeAt: { type: Date },
+        /** The plusUntil they were last reminded about, so each pass is reminded once. */
+        plusReminderFor: { type: Date },
     },
     { timestamps: true },
 );
@@ -71,6 +79,9 @@ const ThreadSchema = new mongoose.Schema(
             country: { type: String, maxlength: 4 },
         },
         pinned: { type: Boolean },
+        /** When each side used its last free message (for the admin growth funnel). */
+        senderOutAt: { type: Date },
+        ownerOutAt: { type: Date },
     },
     { timestamps: true },
 );
@@ -133,6 +144,20 @@ const InviteSchema = new mongoose.Schema(
     { timestamps: true },
 );
 
+/**
+ * Growth tracking: link visits and link shares. No IP, device or sender data:
+ * only which link, when, and for shares how. Kept about 13 months.
+ */
+const EventSchema = new mongoose.Schema({
+    type: { type: String, enum: ['view', 'share'], required: true },
+    profile: { type: mongoose.Types.ObjectId, ref: 'SayItProfile' },
+    via: { type: String, enum: ['whatsapp', 'copy', 'card'] },
+    at: { type: Date, default: () => new Date() },
+});
+EventSchema.index({ at: 1 }, { expireAfterSeconds: 400 * 86_400 });
+EventSchema.index({ type: 1, at: -1 });
+EventSchema.index({ profile: 1, type: 1, at: -1 });
+
 export const SayItProfile = mongoose.model('SayItProfile', ProfileSchema);
 export const SayItThread = mongoose.model('SayItThread', ThreadSchema);
 export const SayItMessage = mongoose.model('SayItMessage', MessageSchema);
@@ -158,3 +183,4 @@ export const SayItPush = mongoose.model('SayItPush', PushSchema);
 export const SayItBan = mongoose.model('SayItBan', BanSchema);
 export const SayItPayment = mongoose.model('SayItPayment', PaymentSchema);
 export const SayItInvite = mongoose.model('SayItInvite', InviteSchema);
+export const SayItEvent = mongoose.model('SayItEvent', EventSchema);

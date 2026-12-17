@@ -29,6 +29,8 @@ export interface PushPayload {
     callId?: string;
     /** Say It: the conversation a sender's notification opens (looked up on the device). */
     chat?: string;
+    /** Say It: unread messages, shown on the app icon where the phone supports it. */
+    badge?: number;
 }
 
 type Target = { endpoint: string; keys: { p256dh: string; auth: string } };

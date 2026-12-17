@@ -31,6 +31,8 @@ r.post('/auth/google', limit(15 * MIN, 30, 'Too many requests. Please wait a few
 
 r.get('/me', sanitizedUser, asyncHandler(c.getMe));
 r.patch('/me', sanitizedUser, validate(v.updateMeSchema), asyncHandler(c.updateMe));
+r.delete('/me', limit(15 * MIN, 5), sanitizedUser, validate(v.deleteMeSchema), asyncHandler(c.deleteMe));
+r.post('/me/shared', limit(MIN, 20), sanitizedUser, validate(v.sharedSchema), asyncHandler(c.shared));
 
 r.get('/inbox', sanitizedUser, validate(v.inboxSchema), asyncHandler(c.inbox));
 r.get('/inbox/:id', sanitizedUser, validate(v.threadSchema), asyncHandler(c.thread));
@@ -67,4 +69,5 @@ adminSayItRoutes.use(sanitizedUser, restrict(['admin']));
 adminSayItRoutes.get('/reports', validate(v.listReportsSchema), asyncHandler(c.listReports));
 adminSayItRoutes.get('/payments', validate(v.listPaymentsSchema), asyncHandler(c.listPayments));
 adminSayItRoutes.get('/analytics', asyncHandler(c.paymentAnalytics));
+adminSayItRoutes.get('/growth', validate(v.growthSchema), asyncHandler(c.growth));
 adminSayItRoutes.post('/reports/:id', validate(v.actOnReportSchema), asyncHandler(c.actOnReport));
