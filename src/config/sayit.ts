@@ -29,6 +29,23 @@ export const SAYIT = {
     dailyCron: () => process.env.SAYIT_DAILY_CRON || '0 7 * * *',
     /** Shown on the sign-in screen and stored as the record of consent. */
     noticeText: "By continuing you'll get CareConnect health tips by email. Unsubscribe anytime.",
+    /** Free conversations: messages each side may write. Plus or an unlock lifts it. */
+    freeMessagesPerSide: 2,
+    /**
+     * What Say It sells, in naira. Passes don't renew by themselves. Change prices
+     * here only: checkout and payment checks both read them.
+     */
+    products: {
+        plus7: { label: 'Say It Plus · 7 days', amount: 500, days: 7 },
+        plus30: { label: 'Say It Plus · 30 days', amount: 1500, days: 30 },
+        unlock: { label: 'Unlock this chat', amount: 200, days: 0 },
+    },
+    currency: 'NGN',
+    /** Friends who create their own link from yours to earn free Plus, and how many days. */
+    invitesForReward: 3,
+    inviteRewardDays: 7,
+    /** On the send page: senders are told before they send. Stored per message as consent. */
+    areaNoticeText: 'People with Say It Plus may see your approximate state. Never your exact location.',
     prompts: [
         'Something you admire about me',
         'A memory with me you will never forget',
@@ -45,3 +62,14 @@ export const RESERVED_HANDLES = new Set([
     'inbox', 't', 'u', 'admin', 'api', 'login', 'logout', 'signin', 'signup', 'settings', 'say-it', 'sayit', 'careconnect', 'robots', 'sitemap', 'manifest', 'favicon', 'icon',
     'support', 'help', 'about', 'privacy', 'terms', 'me', 'new', 'null', 'undefined',
 ]);
+
+export type SayItProduct = keyof typeof SAYIT.products;
+
+/** Nigerian states by their ISO 3166-2 code (geoip-lite gives the code). */
+export const NG_STATES: Record<string, string> = {
+    AB: 'Abia', AD: 'Adamawa', AK: 'Akwa Ibom', AN: 'Anambra', BA: 'Bauchi', BY: 'Bayelsa', BE: 'Benue', BO: 'Borno',
+    CR: 'Cross River', DE: 'Delta', EB: 'Ebonyi', ED: 'Edo', EK: 'Ekiti', EN: 'Enugu', FC: 'Abuja (FCT)', GO: 'Gombe',
+    IM: 'Imo', JI: 'Jigawa', KD: 'Kaduna', KN: 'Kano', KT: 'Katsina', KE: 'Kebbi', KO: 'Kogi', KW: 'Kwara', LA: 'Lagos',
+    NA: 'Nasarawa', NI: 'Niger', OG: 'Ogun', ON: 'Ondo', OS: 'Osun', OY: 'Oyo', PL: 'Plateau', RI: 'Rivers', SO: 'Sokoto',
+    TA: 'Taraba', YO: 'Yobe', ZA: 'Zamfara',
+};

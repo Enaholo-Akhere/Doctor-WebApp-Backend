@@ -1,0 +1,271 @@
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+
+vi.hoisted(() => {
+    process.env.AUTH_EMAIL = 'hello@careconnect.test';
+    process.env.FLUTTER_SECRET_KEY = 'FLWSECK_TEST-x';
+    process.env.FLUTTER_SECRET_WEBHOOK_KEY = 'whsec-test';
+});
+
+const sendMail = vi.hoisted(() => vi.fn(async () => ({ messageId: '<id>' })));
+vi.mock('@utils/message/nodemailer', () => ({ transporter: { sendMail } }));
+
+// Google: a credential here is "email|Full Name".
+vi.mock('games/playerAuth.service', async () => {
+    const mongoose = (await import('mongoose')).default;
+    const ids = new Map<string, string>();
+    const parse = (credential: string) => {
+        const [email, name] = credential.split('|');
+        return { email: email.toLowerCase(), name: name || email.split('@')[0] };
+    };
+    return {
+        verifyGoogleCredential: vi.fn(async (credential: string) => parse(credential)),
+        googleLoginService: vi.fn(async (credential: string) => {
+            const g = parse(credential);
+            if (!ids.has(g.email)) ids.set(g.email, String(new mongoose.Types.ObjectId()));
+            return { data: { _id: ids.get(g.email), name: g.name, email: g.email }, token: 'access', refreshedToken: 'refresh' };
+        }),
+    };
+});
+
+// Flutterwave: checkout returns a link; verify returns whatever `flwTx` holds.
+const flw = vi.hoisted(() => ({ tx: null as null | Record<string, unknown>, posted: [] as any[] }));
+vi.mock('axios', () => ({
+    default: {
+        post: vi.fn(async (_url: string, body: any) => {
+            flw.posted.push(body);
+            return { data: { status: 'success', data: { link: `https://checkout.flutterwave.test/${body.tx_ref}` } } };
+        }),
+        get: vi.fn(async () => ({ data: { status: 'success', data: flw.tx } })),
+    },
+}));
+
+import mongoose from 'mongoose';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import Subscriber from 'marketing/subscriber.model';
+import { SayItInvite, SayItMessage, SayItPayment, SayItProfile, SayItThread } from 'sayit/sayit.models';
+import { getMe, inbox, ownerReply, ownerThread, pinThread, sayItSignIn, senderReply, senderThread, sendMessage } from 'sayit/sayit.service';
+import { handleWebhook, listPayments, plusCheckout, unlockCheckout, verifyPayment } from 'sayit/sayit.pay';
+
+let mongo: MongoMemoryServer;
+beforeAll(async () => {
+    mongo = await MongoMemoryServer.create({ instance: { launchTimeout: 60_000 } });
+    await mongoose.connect(mongo.getUri());
+}, 120_000);
+afterAll(async () => {
+    await mongoose.disconnect();
+    await mongo?.stop();
+});
+afterEach(async () => {
+    flw.tx = null;
+    flw.posted = [];
+    await Promise.all(
+        [Subscriber, SayItProfile, SayItThread, SayItMessage, SayItPayment, SayItInvite].map((m: any) => m.deleteMany({})),
+    );
+});
+
+const year = new Date().getUTCFullYear();
+const LAGOS_IP = '102.89.32.1';
+
+const recipient = async (email = 'ada@x.com', age = 25, ref?: string) => {
+    const r = await sayItSignIn({ credential: `${email}|Ada Obi`, birthYear: year - age, ip: LAGOS_IP, ref });
+    return { ...r, userId: String((r.data as { _id: string })._id) };
+};
+
+const conversation = async (handle: string) => {
+    const { key } = await sendMessage({ handle, text: 'You light up every room', ip: LAGOS_IP });
+    const t = await SayItThread.findOne().sort({ createdAt: -1 });
+    return { key, id: String(t!._id) };
+};
+
+/** Pays for the latest checkout as Flutterwave would report it. */
+const payLatest = async (over: Record<string, unknown> = {}) => {
+    const pay = await SayItPayment.findOne().sort({ _id: -1 });
+    flw.tx = { id: 555001, tx_ref: pay!.txRef, status: 'successful', amount: pay!.amount, currency: 'NGN', ...over };
+    return verifyPayment({ transactionId: String(flw.tx.id), txRef: pay!.txRef });
+};
+
+describe('free chats: 2 messages each side', () => {
+    it('lets each side write twice, then asks for Plus or an unlock', async () => {
+        const ada = await recipient();
+        const { key, id } = await conversation(ada.profile.handle); // sender 1
+        await ownerReply(ada.userId, id, 'Thank you so much!'); // owner 1
+        await senderReply({ key, text: 'You are welcome, friend', ip: LAGOS_IP }); // sender 2
+        await ownerReply(ada.userId, id, 'Who is this? 😄'); // owner 2
+
+        await expect(senderReply({ key, text: 'A secret!', ip: LAGOS_IP })).rejects.toMatchObject({ statusCode: 402 });
+        await expect(ownerReply(ada.userId, id, 'Tell me!')).rejects.toMatchObject({ statusCode: 402 });
+
+        expect((await ownerThread(ada.userId, id)).limit).toMatchObject({ unlimited: false, max: 2, sender: 2, owner: 2 });
+        expect((await senderThread(key)).limit).toMatchObject({ unlimited: false, sender: 2 });
+    });
+
+    it('leaves chats from before the limit unlimited', async () => {
+        const ada = await recipient();
+        const { key, id } = await conversation(ada.profile.handle);
+        await SayItThread.updateOne({ _id: id }, { $unset: { limited: '' } });
+        for (let i = 0; i < 3; i++) {
+            await ownerReply(ada.userId, id, `Reply number ${i}`);
+            await senderReply({ key, text: `Message number ${i}`, ip: LAGOS_IP });
+        }
+        expect((await ownerThread(ada.userId, id)).limit.unlimited).toBe(true);
+    });
+});
+
+describe('Say It Plus', () => {
+    it('is 18+ only', async () => {
+        const teen = await recipient('teen@x.com', 16);
+        await expect(plusCheckout(teen.userId, 'plus7')).rejects.toMatchObject({ statusCode: 403 });
+        expect((await getMe(teen.userId)).plus.canBuy).toBe(false);
+        expect(flw.posted).toHaveLength(0);
+    });
+
+    it('charges the configured price in naira and, once paid, makes every chat unlimited', async () => {
+        const ada = await recipient();
+        const { key, id } = await conversation(ada.profile.handle);
+        await ownerReply(ada.userId, id, 'Thanks!');
+        await ownerReply(ada.userId, id, 'Really, thanks!');
+        await expect(ownerReply(ada.userId, id, 'One more')).rejects.toMatchObject({ statusCode: 402 });
+
+        const { link } = await plusCheckout(ada.userId, 'plus7');
+        expect(link).toMatch(/^https:\/\/checkout\.flutterwave\.test\/sayit-plus7-/);
+        expect(flw.posted[0]).toMatchObject({ amount: 500, currency: 'NGN', customer: { email: 'ada@x.com' } });
+
+        expect(await payLatest()).toMatchObject({ product: 'plus7', status: 'paid' });
+        await ownerReply(ada.userId, id, 'One more');
+        await senderReply({ key, text: 'And another from me', ip: LAGOS_IP });
+        await senderReply({ key, text: 'And one more from me', ip: LAGOS_IP });
+
+        const me = await getMe(ada.userId);
+        expect(me.plus.active).toBe(true);
+        expect((await Subscriber.findOne({ email: 'ada@x.com' }))?.tags).toContain('say-it-plus');
+    });
+
+    it('stacks a second pass on top of the time left', async () => {
+        const ada = await recipient();
+        await plusCheckout(ada.userId, 'plus7');
+        await payLatest({ id: 1 });
+        await plusCheckout(ada.userId, 'plus30');
+        await payLatest({ id: 2 });
+        const until = (await SayItProfile.findOne())!.plusUntil!.getTime();
+        expect(Math.round((until - Date.now()) / 86_400_000)).toBe(37);
+    });
+
+    it('refuses a wrong amount, a wrong currency, a failed payment and a reused transaction', async () => {
+        const ada = await recipient();
+        await plusCheckout(ada.userId, 'plus30');
+        await expect(payLatest({ amount: 100 })).rejects.toMatchObject({ statusCode: 402 });
+        await expect(payLatest({ currency: 'USD' })).rejects.toMatchObject({ statusCode: 402 });
+        await expect(payLatest({ tx_ref: 'sayit-plus30-someoneelse' })).rejects.toMatchObject({ statusCode: 402 });
+        await expect(payLatest({ status: 'failed' })).rejects.toMatchObject({ statusCode: 402 });
+        expect((await getMe(ada.userId)).plus.active).toBe(false);
+
+        // A good payment counts once, however often it's confirmed.
+        await plusCheckout(ada.userId, 'plus7');
+        await payLatest({ id: 777 });
+        await payLatest({ id: 777 });
+        expect(Math.round(((await SayItProfile.findOne())!.plusUntil!.getTime() - Date.now()) / 86_400_000)).toBe(7);
+
+        // The same Flutterwave transaction can't pay for a second order.
+        await plusCheckout(ada.userId, 'plus7');
+        await expect(payLatest({ id: 777 })).rejects.toMatchObject({ statusCode: 409 });
+    });
+
+    it('shows the approximate state to Plus owners only, never the city', async () => {
+        const ada = await recipient();
+        const { id } = await conversation(ada.profile.handle);
+        expect((await ownerThread(ada.userId, id)).area).toBeNull();
+        expect((await inbox(ada.userId)).threads[0].area).toBeNull();
+
+        await SayItProfile.updateOne({}, { plusUntil: new Date(Date.now() + 86_400_000) });
+        expect((await ownerThread(ada.userId, id)).area).toBe('Lagos, Nigeria');
+        expect((await inbox(ada.userId)).threads[0].area).toBe('Lagos, Nigeria');
+        expect(JSON.stringify(await ownerThread(ada.userId, id))).not.toContain(LAGOS_IP);
+
+        // Messages from before the sender notice carry no area.
+        await SayItThread.updateOne({ _id: id }, { $unset: { senderArea: '' } });
+        expect((await ownerThread(ada.userId, id)).area).toBeNull();
+    });
+
+    it('pins favourites to the top, for Plus only', async () => {
+        const ada = await recipient();
+        const first = await conversation(ada.profile.handle);
+        await conversation(ada.profile.handle);
+        await expect(pinThread(ada.userId, first.id, true)).rejects.toMatchObject({ statusCode: 402 });
+        await SayItProfile.updateOne({}, { plusUntil: new Date(Date.now() + 86_400_000) });
+        await pinThread(ada.userId, first.id, true);
+        expect((await inbox(ada.userId)).threads[0]).toMatchObject({ id: first.id, pinned: true });
+    });
+});
+
+describe('a sender unlocking one chat', () => {
+    it('needs no account, and unlocks just that conversation', async () => {
+        const ada = await recipient();
+        const one = await conversation(ada.profile.handle);
+        const two = await conversation(ada.profile.handle);
+        await senderReply({ key: one.key, text: 'Second message here', ip: LAGOS_IP });
+        await expect(senderReply({ key: one.key, text: 'Third message', ip: LAGOS_IP })).rejects.toMatchObject({ statusCode: 402 });
+
+        await unlockCheckout(one.key, 'friend@mail.com');
+        expect(flw.posted[0]).toMatchObject({ amount: 200, customer: { email: 'friend@mail.com' } });
+        // The redirect never carries the secret conversation key.
+        expect(JSON.stringify(flw.posted[0])).not.toContain(one.key);
+        expect(await payLatest()).toMatchObject({ product: 'unlock', status: 'paid' });
+
+        await senderReply({ key: one.key, text: 'Third message', ip: LAGOS_IP });
+        await ownerReply(ada.userId, one.id, 'Reply one');
+        await ownerReply(ada.userId, one.id, 'Reply two');
+        await ownerReply(ada.userId, one.id, 'Reply three');
+        await senderReply({ key: two.key, text: 'Second in chat two', ip: LAGOS_IP });
+        await expect(senderReply({ key: two.key, text: 'Third in chat two', ip: LAGOS_IP })).rejects.toMatchObject({ statusCode: 402 });
+        // A receipt email is not a marketing lead.
+        expect(await Subscriber.exists({ email: 'friend@mail.com' })).toBeNull();
+        await expect(unlockCheckout(one.key, 'friend@mail.com')).rejects.toMatchObject({ statusCode: 409 });
+    });
+});
+
+describe('the Flutterwave webhook', () => {
+    it('ignores a bad signature, and re-checks the payment with Flutterwave before applying it', async () => {
+        const ada = await recipient();
+        await plusCheckout(ada.userId, 'plus7');
+        const pay = (await SayItPayment.findOne())!;
+        const body = { event: 'charge.completed', data: { id: 999, tx_ref: pay.txRef, status: 'successful', amount: 500, currency: 'NGN' } };
+
+        await expect(handleWebhook('wrong', body)).rejects.toMatchObject({ statusCode: 401 });
+        // Flutterwave's own record says it failed: the body's "successful" isn't trusted.
+        flw.tx = { ...body.data, status: 'failed' };
+        await expect(handleWebhook('whsec-test', body)).rejects.toMatchObject({ statusCode: 402 });
+        expect((await getMe(ada.userId)).plus.active).toBe(false);
+
+        flw.tx = body.data;
+        expect(await handleWebhook('whsec-test', body)).toEqual({ ok: true });
+        expect((await getMe(ada.userId)).plus.active).toBe(true);
+        expect(await handleWebhook('whsec-test', { data: { id: 1, tx_ref: 'tx-booking-1', status: 'successful' } })).toEqual({ ignored: true });
+
+        const report = await listPayments({});
+        expect(report.totals).toMatchObject({ revenue: 500, activePlus: 1 });
+        expect(report.payments[0]).toMatchObject({ buyer: `@${ada.profile.handle}`, amount: 500 });
+    });
+});
+
+describe('invite reward', () => {
+    it('gives 7 days of Plus once, when 3 friends make their own link', async () => {
+        const ada = await recipient();
+        await recipient('b@x.com', 22, ada.profile.handle);
+        await recipient('c@x.com', 22, ada.profile.handle);
+        expect((await getMe(ada.userId)).invites).toMatchObject({ joined: 2, needed: 3, rewarded: false });
+        await recipient('d@x.com', 22, ada.profile.handle);
+        // Signing in again, or more friends, adds nothing more.
+        await recipient('d@x.com', 22, ada.profile.handle);
+        await recipient('e@x.com', 22, ada.profile.handle);
+
+        const me = await getMe(ada.userId);
+        expect(me.invites).toMatchObject({ joined: 4, rewarded: true });
+        expect(Math.round((new Date(me.plus.until!).getTime() - Date.now()) / 86_400_000)).toBe(7);
+    });
+
+    it('counts invites for under-18s but gives them no Plus', async () => {
+        const teen = await recipient('teen@x.com', 16);
+        for (const e of ['b@x.com', 'c@x.com', 'd@x.com']) await recipient(e, 22, teen.profile.handle);
+        expect((await getMe(teen.userId)).plus.active).toBe(false);
+    });
+});

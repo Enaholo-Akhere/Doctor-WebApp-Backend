@@ -15,6 +15,8 @@ export const signInSchema = z.object({
     body: z.object({
         credential: z.string({ required_error: 'Google credential is required' }).min(20, 'Invalid Google credential'),
         birthYear: z.number().int().min(thisYear - 110).max(thisYear).optional(),
+        /** The friend whose send page they came from. */
+        ref: handle.optional(),
     }),
 });
 
@@ -44,6 +46,21 @@ export const inboxSchema = z.object({ query: z.object({ page: z.coerce.number().
 export const threadSchema = z.object({ params: z.object({ id }) });
 export const ownerReplySchema = z.object({ params: z.object({ id }), body: z.object({ text }) });
 export const reportSchema = z.object({ params: z.object({ id }), body: z.object({ reason: z.string().trim().max(300).optional() }) });
+
+export const pinSchema = z.object({ params: z.object({ id }), body: z.object({ pinned: z.boolean() }) });
+
+export const plusCheckoutSchema = z.object({ body: z.object({ plan: z.enum(['plus7', 'plus30']) }) });
+export const unlockCheckoutSchema = z.object({
+    params: z.object({ key }),
+    body: z.object({ email: z.string().trim().email('Enter a valid email for your receipt').max(120) }),
+});
+export const verifyPaymentSchema = z.object({
+    query: z.object({
+        transaction_id: z.string().regex(/^\d{1,20}$/, 'Payment not found'),
+        tx_ref: z.string().regex(/^sayit-[\w-]{5,60}$/, 'Payment not found'),
+    }),
+});
+export const listPaymentsSchema = z.object({ query: z.object({ page: z.coerce.number().int().min(1).max(1000).optional() }) });
 
 export const listReportsSchema = z.object({
     query: z.object({ page: z.coerce.number().int().min(1).max(1000).optional(), reviewed: z.enum(['true', 'false']).optional() }),

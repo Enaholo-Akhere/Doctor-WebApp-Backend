@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { setRefreshCookie } from 'Controllers/authController';
 import * as s from './sayit.service';
+import * as pay from './sayit.pay';
 import { clientIp } from '@utils/clientIp';
 
 const me = (res: Response) => String(res.locals.auth.id);
@@ -11,6 +12,7 @@ export const signIn = async (req: Request, res: Response) => {
     const { data, token, refreshedToken, profile, created } = await s.sayItSignIn({
         credential: req.body.credential,
         birthYear: req.body.birthYear,
+        ref: req.body.ref,
         ip: clientIp(req),
     });
     setRefreshCookie(res, refreshedToken);
@@ -38,9 +40,26 @@ export const senderReply = async (req: Request, res: Response) =>
 export const inbox = async (req: Request, res: Response) => ok(res, await s.inbox(me(res), Number(req.query.page) || 1));
 export const thread = async (req: Request, res: Response) => ok(res, await s.ownerThread(me(res), req.params.id));
 export const reply = async (req: Request, res: Response) => ok(res, await s.ownerReply(me(res), req.params.id, req.body.text), 201);
+export const pin = async (req: Request, res: Response) => ok(res, await s.pinThread(me(res), req.params.id, req.body.pinned));
 export const remove = async (req: Request, res: Response) => ok(res, await s.deleteThread(me(res), req.params.id));
 export const block = async (req: Request, res: Response) => ok(res, await s.blockThread(me(res), req.params.id));
 export const report = async (req: Request, res: Response) => ok(res, await s.reportThread(me(res), req.params.id, req.body.reason));
+
+// ---------- Say It Plus and chat unlocks ----------
+
+export const prices = async (_req: Request, res: Response) => {
+    res.set('Cache-Control', 'public, max-age=300');
+    ok(res, pay.prices());
+};
+export const plusCheckout = async (req: Request, res: Response) => ok(res, await pay.plusCheckout(me(res), req.body.plan), 201);
+export const unlockCheckout = async (req: Request, res: Response) => ok(res, await pay.unlockCheckout(req.params.key, req.body.email), 201);
+export const verifyPayment = async (req: Request, res: Response) => {
+    res.set('Cache-Control', 'no-store');
+    ok(res, await pay.verifyPayment({ transactionId: String(req.query.transaction_id), txRef: String(req.query.tx_ref) }));
+};
+/** Flutterwave expects a quick 200 for anything it may not retry. */
+export const webhook = async (req: Request, res: Response) => ok(res, await pay.handleWebhook(req.get('verif-hash'), req.body));
+export const listPayments = async (req: Request, res: Response) => ok(res, await pay.listPayments({ page: Number(req.query.page) || 1 }));
 
 export const listReports = async (req: Request, res: Response) =>
     ok(res, await s.listReports({ page: Number(req.query.page) || 1, reviewed: req.query.reviewed === 'true' }));

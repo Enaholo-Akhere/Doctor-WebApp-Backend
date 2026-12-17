@@ -3,11 +3,11 @@ import geoip from 'geoip-lite';
 import mongoose from 'mongoose';
 import { appError } from '@utils/appError';
 import { winston_logger } from '@utils/logger';
-import { RESERVED_HANDLES, SAYIT } from 'config/sayit';
+import { NG_STATES, RESERVED_HANDLES, SAYIT } from 'config/sayit';
 import { googleLoginService, verifyGoogleCredential } from 'games/playerAuth.service';
 import { captureSubscriber } from 'marketing/subscriber.service';
 import { checkMessage } from './filter';
-import { SayItBan, SayItMessage, SayItProfile, SayItThread } from './sayit.models';
+import { SayItBan, SayItInvite, SayItMessage, SayItProfile, SayItThread } from './sayit.models';
 import { notifyNewMessage } from './sayit.notify';
 
 type Location = { country?: string; region?: string; city?: string };
@@ -25,6 +25,63 @@ export const locate = (ip?: string): Location | undefined => {
     const geo = geoip.lookup(ip.replace(/^::ffff:/, ''));
     if (!geo) return undefined;
     return { country: geo.country || undefined, region: geo.region || undefined, city: geo.city || undefined };
+};
+
+/** State (Nigeria only) and country for the Plus area chip. Never the city. */
+export const areaOf = (ip?: string): { state?: string; country?: string } | undefined => {
+    const l = locate(ip);
+    if (!l?.country) return undefined;
+    return { country: l.country, state: l.country === 'NG' && l.region ? NG_STATES[l.region] : undefined };
+};
+
+const countryName = (code: string) => {
+    try {
+        return new Intl.DisplayNames(['en'], { type: 'region' }).of(code) ?? code;
+    } catch {
+        return code;
+    }
+};
+
+export const isAdult = (p: { birthYear: number }) => ageThisYear(p.birthYear) >= SAYIT.adultAge;
+export const plusActive = (p: { plusUntil?: Date | null }, now = new Date()) => Boolean(p.plusUntil && p.plusUntil > now);
+
+type Owner = { plusUntil?: Date | null; birthYear: number };
+type ThreadLike = {
+    _id: mongoose.Types.ObjectId;
+    limited?: boolean | null;
+    unlocked?: boolean | null;
+    senderArea?: { state?: string | null; country?: string | null } | null;
+};
+
+/** "≈ Lagos, Nigeria": Plus owners (18+) only, and only for messages sent after the notice. */
+export const areaLabel = (t: ThreadLike, owner: Owner) => {
+    const a = t.senderArea;
+    if (!a?.country || !plusActive(owner) || !isAdult(owner)) return null;
+    const country = countryName(a.country);
+    return a.state ? `${a.state}, ${country}` : country;
+};
+
+/** How many messages each side has written, and whether either side is now out of messages. */
+export const limitOf = async (t: ThreadLike, owner: Owner) => {
+    const unlimited = !t.limited || Boolean(t.unlocked) || plusActive(owner);
+    const counts = await SayItMessage.aggregate([{ $match: { thread: t._id } }, { $group: { _id: '$from', n: { $sum: 1 } } }]);
+    const n = (from: string) => counts.find((c) => c._id === from)?.n ?? 0;
+    const max = SAYIT.freeMessagesPerSide;
+    return { unlimited, max, sender: n('sender'), owner: n('owner') };
+};
+
+const refuseOverLimit = async (t: ThreadLike, owner: Owner, side: 'sender' | 'owner') => {
+    const l = await limitOf(t, owner);
+    if (!l.unlimited && l[side] >= l.max) {
+        throw appError({
+            message:
+                side === 'owner'
+                    ? `Free chats allow ${l.max} replies each. Get Say It Plus for unlimited replies.`
+                    : `Free chats allow ${l.max} messages each. Unlock this chat to keep talking.`,
+            statusCode: 402,
+            extras: { reason: 'reply-limit', side },
+        });
+    }
 };
 
 export const hashIp = (ip?: string) =>
@@ -69,6 +126,7 @@ export const profileView = (p: InstanceType<typeof SayItProfile>) => ({
     paused: p.paused,
     emailAlerts: p.emailAlerts,
     link: `${SAYIT.clientUrl()}/${p.handle}`,
+    plus: { active: plusActive(p), until: plusActive(p) ? p.plusUntil : null, canBuy: isAdult(p) },
 });
 
 // ---------- sign in ----------
@@ -78,7 +136,7 @@ export const profileView = (p: InstanceType<typeof SayItProfile>) => ({
  * are turned away before any account is made. Everyone who signs in joins the
  * marketing list (the sign-in screen says so); under-18s are kept off campaigns.
  */
-export const sayItSignIn = async ({ credential, birthYear, ip }: { credential: string; birthYear?: number; ip?: string }) => {
+export const sayItSignIn = async ({ credential, birthYear, ip, ref }: { credential: string; birthYear?: number; ip?: string; ref?: string }) => {
     const google = await verifyGoogleCredential(credential);
     let profile = await SayItProfile.findOne({ email: google.email });
 
@@ -129,7 +187,34 @@ export const sayItSignIn = async ({ credential, birthYear, ip }: { credential: s
         revive: false,
     }).catch((e) => winston_logger.error(`sayit: lead capture failed: ${e?.message}`));
 
+    if (created && ref) await creditInvite(ref, profile).catch((e) => winston_logger.error(`sayit: invite failed: ${e?.message}`));
+
     return { ...session, profile: profileView(profile), created };
+};
+
+/**
+ * A new link made from a friend's send page. When SAYIT.invitesForReward friends
+ * have joined, the friend gets SAYIT.inviteRewardDays of Plus, once (18+ only).
+ */
+export const creditInvite = async (refHandle: string, invitee: InstanceType<typeof SayItProfile>) => {
+    const referrer = await SayItProfile.findOne({ handle: refHandle.toLowerCase() });
+    if (!referrer || referrer._id.equals(invitee._id)) return;
+    try {
+        await SayItInvite.create({ referrer: referrer._id, invitee: invitee._id });
+    } catch (e: any) {
+        if (e?.code === 11000) return; // Already counted.
+        throw e;
+    }
+    if (referrer.inviteRewardAt || !isAdult(referrer)) return;
+    const joined = await SayItInvite.countDocuments({ referrer: referrer._id });
+    if (joined < SAYIT.invitesForReward) return;
+    const now = new Date();
+    const from = plusActive(referrer, now) ? referrer.plusUntil! : now;
+    // Atomic: the reward is given once even if two invites land together.
+    await SayItProfile.updateOne(
+        { _id: referrer._id, inviteRewardAt: null },
+        { inviteRewardAt: now, plusUntil: new Date(from.getTime() + SAYIT.inviteRewardDays * 86_400_000) },
+    );
 };
 
 // ---------- the recipient's own settings ----------
@@ -146,7 +231,12 @@ export const getMe = async (userId: string) => {
         { $match: { owner: p._id, status: 'open' } },
         { $group: { _id: null, n: { $sum: '$ownerUnread' } } },
     ]);
-    return { ...profileView(p), unread: unread[0]?.n ?? 0 };
+    const joined = await SayItInvite.countDocuments({ referrer: p._id });
+    return {
+        ...profileView(p),
+        unread: unread[0]?.n ?? 0,
+        invites: { joined, needed: SAYIT.invitesForReward, rewardDays: SAYIT.inviteRewardDays, rewarded: Boolean(p.inviteRewardAt) },
+    };
 };
 
 export const updateMe = async (
@@ -174,7 +264,14 @@ export const updateMe = async (
 export const publicProfile = async (handle: string) => {
     const p = await SayItProfile.findOne({ handle: handle.toLowerCase() });
     if (!p) throw appError({ message: "This Say It link doesn't exist", statusCode: 404 });
-    return { handle: p.handle, displayName: p.displayName, prompt: p.prompt, paused: p.paused, prompts: SAYIT.prompts };
+    return {
+        handle: p.handle,
+        displayName: p.displayName,
+        prompt: p.prompt,
+        paused: p.paused,
+        prompts: SAYIT.prompts,
+        areaNotice: SAYIT.areaNoticeText,
+    };
 };
 
 const refuseBlocked = async (owner: InstanceType<typeof SayItProfile>, ipHash: string) => {
@@ -200,6 +297,9 @@ export const sendMessage = async ({ handle, text, prompt, ip }: { handle: string
         senderIp: ip?.replace(/^::ffff:/, '').slice(0, 64),
         senderIpHash: ipHash,
         senderLocation: locate(ip),
+        // The send page shows SAYIT.areaNoticeText next to the Send button.
+        senderArea: areaOf(ip),
+        limited: true,
         lastText: clean.slice(0, 120),
         lastFrom: 'sender',
         ownerUnread: 1,
@@ -226,7 +326,7 @@ const threadByKey = async (key: string) => {
 /** The sender's side of a conversation. */
 export const senderThread = async (key: string) => {
     const t = await threadByKey(key);
-    const owner = await SayItProfile.findById(t.owner).select('displayName handle');
+    const owner = await SayItProfile.findById(t.owner).select('displayName handle plusUntil birthYear');
     const open = t.status === 'open' && !t.blocked;
     if (t.senderUnread) await SayItThread.updateOne({ _id: t._id }, { senderUnread: 0 });
     return {
@@ -235,6 +335,8 @@ export const senderThread = async (key: string) => {
         prompt: t.prompt,
         open,
         messages: open ? await messagesOf(t._id) : [],
+        limit: owner && open ? await limitOf(t, owner) : null,
+        unlockPrice: SAYIT.products.unlock.amount,
     };
 };
 
@@ -245,6 +347,7 @@ export const senderReply = async ({ key, text, ip }: { key: string; text: string
     if (await isBanned(hashIp(ip))) throw appError({ message: "You can't send messages to this person.", statusCode: 403 });
     const owner = await SayItProfile.findById(t.owner);
     if (!owner) throw appError({ message: 'Conversation not found', statusCode: 404 });
+    await refuseOverLimit(t, owner, 'sender');
 
     const m = await SayItMessage.create({ thread: t._id, from: 'sender', text: clean });
     await SayItThread.updateOne(
@@ -262,7 +365,7 @@ export const inbox = async (userId: string, page = 1) => {
     const limit = 30;
     const q = { owner: p._id, status: 'open' };
     const [rows, total] = await Promise.all([
-        SayItThread.find(q).sort({ lastMessageAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+        SayItThread.find(q).sort({ pinned: -1, lastMessageAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
         SayItThread.countDocuments(q),
     ]);
     return {
@@ -273,6 +376,8 @@ export const inbox = async (userId: string, page = 1) => {
             lastFrom: t.lastFrom,
             lastMessageAt: t.lastMessageAt,
             unread: t.ownerUnread,
+            pinned: Boolean(t.pinned),
+            area: areaLabel(t, p),
         })),
         total,
         page,
@@ -289,21 +394,39 @@ const ownThread = async (userId: string, id: string) => {
 };
 
 export const ownerThread = async (userId: string, id: string) => {
-    const { t } = await ownThread(userId, id);
+    const { p, t } = await ownThread(userId, id);
     if (t.ownerUnread) await SayItThread.updateOne({ _id: t._id }, { ownerUnread: 0 });
-    return { id: String(t._id), prompt: t.prompt, blocked: t.blocked, messages: await messagesOf(t._id) };
+    return {
+        id: String(t._id),
+        prompt: t.prompt,
+        blocked: t.blocked,
+        pinned: Boolean(t.pinned),
+        area: areaLabel(t, p),
+        limit: await limitOf(t, p),
+        messages: await messagesOf(t._id),
+    };
 };
 
 export const ownerReply = async (userId: string, id: string, text: string) => {
     const clean = ensureKind(text);
-    const { t } = await ownThread(userId, id);
+    const { p, t } = await ownThread(userId, id);
     if (t.blocked) throw appError({ message: 'You blocked this person.', statusCode: 410 });
+    await refuseOverLimit(t, p, 'owner');
     const m = await SayItMessage.create({ thread: t._id, from: 'owner', text: clean });
     await SayItThread.updateOne(
         { _id: t._id },
         { $inc: { senderUnread: 1 }, lastMessageAt: new Date(), lastText: clean.slice(0, 120), lastFrom: 'owner' },
     );
     return { id: String(m._id), from: 'owner' as const, text: clean, at: m.createdAt };
+};
+
+/** Plus: keep a favourite conversation at the top of the inbox. */
+export const pinThread = async (userId: string, id: string, pinned: boolean) => {
+    const { p, t } = await ownThread(userId, id);
+    if (pinned && !plusActive(p)) throw appError({ message: 'Pinning is part of Say It Plus.', statusCode: 402, extras: { reason: 'plus' } });
+    t.pinned = pinned || undefined;
+    await t.save();
+    return { pinned: Boolean(t.pinned) };
 };
 
 export const deleteThread = async (userId: string, id: string) => {

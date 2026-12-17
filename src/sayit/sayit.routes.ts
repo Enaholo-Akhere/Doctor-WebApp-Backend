@@ -35,6 +35,7 @@ r.patch('/me', sanitizedUser, validate(v.updateMeSchema), asyncHandler(c.updateM
 r.get('/inbox', sanitizedUser, validate(v.inboxSchema), asyncHandler(c.inbox));
 r.get('/inbox/:id', sanitizedUser, validate(v.threadSchema), asyncHandler(c.thread));
 r.post('/inbox/:id/reply', limit(MIN, 20), sanitizedUser, validate(v.ownerReplySchema), asyncHandler(c.reply));
+r.post('/inbox/:id/pin', sanitizedUser, validate(v.pinSchema), asyncHandler(c.pin));
 r.delete('/inbox/:id', sanitizedUser, validate(v.threadSchema), asyncHandler(c.remove));
 r.post('/inbox/:id/block', sanitizedUser, validate(v.threadSchema), asyncHandler(c.block));
 r.post('/inbox/:id/report', sanitizedUser, validate(v.reportSchema), asyncHandler(c.report));
@@ -45,8 +46,17 @@ r.post('/u/:handle/messages', sendPerMinute, sendPerDay, validate(v.sendSchema),
 r.get('/t/:key', limit(MIN, 60), validate(v.keySchema), asyncHandler(c.senderThread));
 r.post('/t/:key/replies', sendPerMinute, sendPerDay, validate(v.senderReplySchema), asyncHandler(c.senderReply));
 
+// Say It Plus and chat unlocks (Flutterwave).
+const payLimit = limit(15 * MIN, 20, 'Too many payment attempts. Please wait a few minutes.');
+r.get('/plus/prices', asyncHandler(c.prices));
+r.post('/plus/checkout', payLimit, sanitizedUser, validate(v.plusCheckoutSchema), asyncHandler(c.plusCheckout));
+r.post('/t/:key/unlock', payLimit, validate(v.unlockCheckoutSchema), asyncHandler(c.unlockCheckout));
+r.get('/pay/verify', limit(MIN, 30), validate(v.verifyPaymentSchema), asyncHandler(c.verifyPayment));
+r.post('/pay/webhook', asyncHandler(c.webhook));
+
 /** Admin review of reported conversations. Mounted at /admin/sayit. */
 export const adminSayItRoutes = express.Router();
 adminSayItRoutes.use(sanitizedUser, restrict(['admin']));
 adminSayItRoutes.get('/reports', validate(v.listReportsSchema), asyncHandler(c.listReports));
+adminSayItRoutes.get('/payments', validate(v.listPaymentsSchema), asyncHandler(c.listPayments));
 adminSayItRoutes.post('/reports/:id', validate(v.actOnReportSchema), asyncHandler(c.actOnReport));

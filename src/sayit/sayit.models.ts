@@ -17,6 +17,10 @@ const ProfileSchema = new mongoose.Schema(
         /** Email alerts: the last one sent, and messages since then not yet told about. */
         lastAlertAt: { type: Date },
         pendingAlerts: { type: Number, default: 0 },
+        /** Say It Plus is active until this moment. */
+        plusUntil: { type: Date },
+        /** When their invite reward was given (once per person). */
+        inviteRewardAt: { type: Date },
     },
     { timestamps: true },
 );
@@ -51,10 +55,26 @@ const ThreadSchema = new mongoose.Schema(
         reviewAction: { type: String, enum: ['dismiss', 'remove', 'ban'] },
         ownerUnread: { type: Number, default: 0 },
         senderUnread: { type: Number, default: 0 },
+        /**
+         * Free conversations allow SAYIT.freeMessagesPerSide messages each side. Set
+         * on new conversations only: ones from before the limit stay unlimited.
+         */
+        limited: { type: Boolean },
+        /** The sender paid to unlock this conversation. */
+        unlocked: { type: Boolean },
+        /**
+         * Approximate state and country, for Plus owners. Only stored when the send
+         * page showed SAYIT.areaNoticeText; kept for the conversation's life (unlike senderIp).
+         */
+        senderArea: {
+            state: { type: String, maxlength: 40 },
+            country: { type: String, maxlength: 4 },
+        },
+        pinned: { type: Boolean },
     },
     { timestamps: true },
 );
-ThreadSchema.index({ owner: 1, status: 1, lastMessageAt: -1 });
+ThreadSchema.index({ owner: 1, status: 1, pinned: -1, lastMessageAt: -1 });
 
 const MessageSchema = new mongoose.Schema(
     {
@@ -76,7 +96,39 @@ const BanSchema = new mongoose.Schema(
     { timestamps: true },
 );
 
+/** A Plus pass or a chat unlock, paid with Flutterwave. */
+const PaymentSchema = new mongoose.Schema(
+    {
+        product: { type: String, enum: Object.keys(SAYIT.products), required: true },
+        /** Plus: the buyer. Unlock: the conversation (whose owner is not the buyer). */
+        profile: { type: mongoose.Types.ObjectId, ref: 'SayItProfile', index: true },
+        thread: { type: mongoose.Types.ObjectId, ref: 'SayItThread' },
+        /** For the receipt and disputes only: never linked to the anonymous sender's messages elsewhere. */
+        email: { type: String, lowercase: true, trim: true },
+        amount: { type: Number, required: true },
+        currency: { type: String, required: true },
+        txRef: { type: String, required: true, unique: true },
+        status: { type: String, enum: ['pending', 'paid', 'failed'], default: 'pending', index: true },
+        /** Flutterwave's transaction id: each one can pay for one thing only. */
+        flwId: { type: String, unique: true, sparse: true },
+        paidAt: { type: Date },
+    },
+    { timestamps: true },
+);
+PaymentSchema.index({ status: 1, paidAt: -1 });
+
+/** Someone created their own link from a friend's send page. */
+const InviteSchema = new mongoose.Schema(
+    {
+        referrer: { type: mongoose.Types.ObjectId, ref: 'SayItProfile', required: true, index: true },
+        invitee: { type: mongoose.Types.ObjectId, ref: 'SayItProfile', required: true, unique: true },
+    },
+    { timestamps: true },
+);
+
 export const SayItProfile = mongoose.model('SayItProfile', ProfileSchema);
 export const SayItThread = mongoose.model('SayItThread', ThreadSchema);
 export const SayItMessage = mongoose.model('SayItMessage', MessageSchema);
 export const SayItBan = mongoose.model('SayItBan', BanSchema);
+export const SayItPayment = mongoose.model('SayItPayment', PaymentSchema);
+export const SayItInvite = mongoose.model('SayItInvite', InviteSchema);
