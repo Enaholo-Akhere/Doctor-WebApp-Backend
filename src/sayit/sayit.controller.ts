@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { setRefreshCookie } from 'Controllers/authController';
 import * as s from './sayit.service';
 import * as pay from './sayit.pay';
+import * as push from './sayit.push';
 import { clientIp } from '@utils/clientIp';
 
 const me = (res: Response) => String(res.locals.auth.id);
@@ -68,3 +69,9 @@ export const paymentAnalytics = async (_req: Request, res: Response) => {
 export const listReports = async (req: Request, res: Response) =>
     ok(res, await s.listReports({ page: Number(req.query.page) || 1, reviewed: req.query.reviewed === 'true' }));
 export const actOnReport = async (req: Request, res: Response) => ok(res, await s.actOnReport(req.params.id, req.body.action));
+
+// Push notifications: the owner's devices, or a sender's devices for one conversation.
+export const ownerPushOn = async (req: Request, res: Response) => ok(res, await push.subscribeOwner(me(res), req.body, req.get('user-agent')), 201);
+export const ownerPushOff = async (req: Request, res: Response) => ok(res, await push.unsubscribeOwner(me(res), req.body.endpoint));
+export const senderPushOn = async (req: Request, res: Response) => ok(res, await push.subscribeSender(req.params.key, req.body, req.get('user-agent')), 201);
+export const senderPushOff = async (req: Request, res: Response) => ok(res, await push.unsubscribeSender(req.params.key, req.body.endpoint));

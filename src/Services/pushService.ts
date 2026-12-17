@@ -19,7 +19,7 @@ if (isPushConfigured) webpush.setVapidDetails(subject, publicKey!, privateKey!);
 export const getPushPublicKey = () => (isPushConfigured ? publicKey! : null);
 
 export interface PushPayload {
-    type: 'call' | 'call-missed' | 'booking';
+    type: 'call' | 'call-missed' | 'booking' | 'sayit';
     title: string;
     body: string;
     /** Same tag replaces the previous notification (ringing -> missed). */
@@ -27,7 +27,33 @@ export interface PushPayload {
     url: string;
     icon?: string;
     callId?: string;
+    /** Say It: the conversation a sender's notification opens (looked up on the device). */
+    chat?: string;
 }
+
+type Target = { endpoint: string; keys: { p256dh: string; auth: string } };
+
+/** Sends to one subscription. 'gone' means the browser unsubscribed: delete it. */
+export const sendToSubscription = async (
+    sub: Target,
+    payload: PushPayload,
+    { ttl = 60, urgency = 'high' as webpush.Urgency } = {}
+): Promise<'sent' | 'gone' | 'failed' | 'off'> => {
+    if (!isPushConfigured) return 'off';
+    try {
+        await webpush.sendNotification({ endpoint: sub.endpoint, keys: sub.keys }, JSON.stringify(payload), {
+            TTL: ttl,
+            urgency,
+            topic: payload.tag.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32),
+        });
+        return 'sent';
+    } catch (error: any) {
+        // 404/410: the browser unsubscribed or the subscription expired.
+        if (error?.statusCode === 404 || error?.statusCode === 410) return 'gone';
+        winston_logger.error(`web push failed: ${error?.statusCode ?? ''} ${error?.message ?? error}`);
+        return 'failed';
+    }
+};
 
 export const saveSubscription = async (
     userId: string,
@@ -57,22 +83,9 @@ export const sendToUser = async (
     const subs = await PushSubscription.find({ userId }).lean();
     const results = await Promise.all(
         subs.map(async (s) => {
-            try {
-                await webpush.sendNotification(
-                    { endpoint: s.endpoint, keys: s.keys },
-                    JSON.stringify(payload),
-                    { TTL: ttl, urgency, topic: payload.tag.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) }
-                );
-                return true;
-            } catch (error: any) {
-                // 404/410: the browser unsubscribed or the subscription expired.
-                if (error?.statusCode === 404 || error?.statusCode === 410) {
-                    await PushSubscription.deleteOne({ _id: s._id }).catch(() => undefined);
-                } else {
-                    winston_logger.error(`web push failed: ${error?.statusCode ?? ''} ${error?.message ?? error}`);
-                }
-                return false;
-            }
+            const r = await sendToSubscription(s, payload, { ttl, urgency });
+            if (r === 'gone') await PushSubscription.deleteOne({ _id: s._id }).catch(() => undefined);
+            return r === 'sent';
         })
     );
     return results.filter(Boolean).length;

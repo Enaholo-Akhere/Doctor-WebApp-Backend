@@ -132,6 +132,25 @@ const InviteSchema = new mongoose.Schema(
 export const SayItProfile = mongoose.model('SayItProfile', ProfileSchema);
 export const SayItThread = mongoose.model('SayItThread', ThreadSchema);
 export const SayItMessage = mongoose.model('SayItMessage', MessageSchema);
+
+/**
+ * A device that asked for Say It notifications: the link owner's (profile) or
+ * an anonymous sender's for one conversation (thread). Kept apart from
+ * CareConnect's own push subscriptions so each site only wakes its own devices.
+ */
+const PushSchema = new mongoose.Schema(
+    {
+        endpoint: { type: String, required: true },
+        keys: { p256dh: { type: String, required: true }, auth: { type: String, required: true } },
+        profile: { type: mongoose.Types.ObjectId, ref: 'SayItProfile', index: true },
+        thread: { type: mongoose.Types.ObjectId, ref: 'SayItThread', index: true },
+        userAgent: { type: String },
+    },
+    { timestamps: true },
+);
+// One row per device and owner, or per device and conversation.
+PushSchema.index({ endpoint: 1, profile: 1, thread: 1 }, { unique: true });
+export const SayItPush = mongoose.model('SayItPush', PushSchema);
 export const SayItBan = mongoose.model('SayItBan', BanSchema);
 export const SayItPayment = mongoose.model('SayItPayment', PaymentSchema);
 export const SayItInvite = mongoose.model('SayItInvite', InviteSchema);

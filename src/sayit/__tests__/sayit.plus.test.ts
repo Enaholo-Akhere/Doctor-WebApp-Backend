@@ -50,6 +50,8 @@ let mongo: MongoMemoryServer;
 beforeAll(async () => {
     mongo = await MongoMemoryServer.create({ instance: { launchTimeout: 60_000 } });
     await mongoose.connect(mongo.getUri());
+    // Unique indexes (paid transactions, push devices) must exist before the tests rely on them.
+    await Promise.all(mongoose.modelNames().map((n) => mongoose.model(n).init()));
 }, 120_000);
 afterAll(async () => {
     await mongoose.disconnect();

@@ -40,6 +40,17 @@ export const sendSchema = z.object({
 });
 
 export const keySchema = z.object({ params: z.object({ key }) });
+
+/** A browser push subscription (PushSubscription.toJSON()). */
+const pushSubscription = z.object({
+    endpoint: z.string().url().max(2000).startsWith('https://'),
+    keys: z.object({ p256dh: z.string().min(1).max(200), auth: z.string().min(1).max(100) }),
+});
+const endpoint = z.object({ endpoint: z.string().url().max(2000) });
+export const ownerPushSchema = z.object({ body: pushSubscription });
+export const ownerPushOffSchema = z.object({ body: endpoint });
+export const senderPushSchema = z.object({ params: z.object({ key }), body: pushSubscription });
+export const senderPushOffSchema = z.object({ params: z.object({ key }), body: endpoint });
 export const senderReplySchema = z.object({ params: z.object({ key }), body: z.object({ text }) });
 
 export const inboxSchema = z.object({ query: z.object({ page: z.coerce.number().int().min(1).max(1000).optional() }) });

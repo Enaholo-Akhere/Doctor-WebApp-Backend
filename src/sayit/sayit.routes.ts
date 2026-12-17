@@ -46,6 +46,13 @@ r.post('/u/:handle/messages', sendPerMinute, sendPerDay, validate(v.sendSchema),
 r.get('/t/:key', limit(MIN, 60), validate(v.keySchema), asyncHandler(c.senderThread));
 r.post('/t/:key/replies', sendPerMinute, sendPerDay, validate(v.senderReplySchema), asyncHandler(c.senderReply));
 
+// Push notifications (Web Push). The public key is at GET /push/public-key.
+const pushLimit = limit(MIN, 10, 'Too many requests. Please wait a little and try again.');
+r.post('/push', pushLimit, sanitizedUser, validate(v.ownerPushSchema), asyncHandler(c.ownerPushOn));
+r.post('/push/off', pushLimit, sanitizedUser, validate(v.ownerPushOffSchema), asyncHandler(c.ownerPushOff));
+r.post('/t/:key/push', pushLimit, validate(v.senderPushSchema), asyncHandler(c.senderPushOn));
+r.post('/t/:key/push/off', pushLimit, validate(v.senderPushOffSchema), asyncHandler(c.senderPushOff));
+
 // Say It Plus and chat unlocks (Flutterwave).
 const payLimit = limit(15 * MIN, 20, 'Too many payment attempts. Please wait a few minutes.');
 r.get('/plus/prices', asyncHandler(c.prices));

@@ -9,6 +9,7 @@ import { captureSubscriber } from 'marketing/subscriber.service';
 import { checkMessage } from './filter';
 import { SayItBan, SayItInvite, SayItMessage, SayItProfile, SayItThread } from './sayit.models';
 import { notifyNewMessage } from './sayit.notify';
+import { pushOwner, pushSender } from './sayit.push';
 
 type Location = { country?: string; region?: string; city?: string };
 
@@ -313,6 +314,7 @@ export const sendMessage = async ({ handle, text, prompt, ip }: { handle: string
     });
     await SayItMessage.create({ thread: thread._id, from: 'sender', text: clean });
     await notifyNewMessage(owner).catch((e) => winston_logger.error(`sayit: alert failed: ${e?.message}`));
+    await pushOwner(owner._id, thread._id);
     return { key, to: owner.displayName };
 };
 
@@ -337,6 +339,8 @@ export const senderThread = async (key: string) => {
     const open = t.status === 'open' && !t.blocked;
     if (t.senderUnread) await SayItThread.updateOne({ _id: t._id }, { senderUnread: 0 });
     return {
+        // Lets the sender's device open this chat from a notification.
+        id: String(t._id),
         to: owner?.displayName ?? 'Someone',
         handle: owner?.handle,
         prompt: t.prompt,
@@ -362,6 +366,7 @@ export const senderReply = async ({ key, text, ip }: { key: string; text: string
         { $inc: { ownerUnread: 1 }, lastMessageAt: new Date(), lastText: clean.slice(0, 120), lastFrom: 'sender' },
     );
     await notifyNewMessage(owner).catch((e) => winston_logger.error(`sayit: alert failed: ${e?.message}`));
+    await pushOwner(owner._id, t._id);
     return { id: String(m._id), from: 'sender' as const, text: clean, at: m.createdAt };
 };
 
@@ -424,6 +429,7 @@ export const ownerReply = async (userId: string, id: string, text: string) => {
         { _id: t._id },
         { $inc: { senderUnread: 1 }, lastMessageAt: new Date(), lastText: clean.slice(0, 120), lastFrom: 'owner' },
     );
+    await pushSender(t._id);
     return { id: String(m._id), from: 'owner' as const, text: clean, at: m.createdAt };
 };
 
